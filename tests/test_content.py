@@ -815,3 +815,70 @@ def test_a_web_page_with_company_or_finance_in_its_address_is_external(fixture_v
     rel = "content/drafts/2027-01-02-web.md"
     (fixture_vault / rel).write_text(ready_draft(f"A claim.\n\n## Notes for the owner\n\n- Sources used: wiki/notes/source-note.md, {text}\n"))
     assert findings(fixture_vault, rel) == [], text
+
+
+# ---------------------------------------------------------------- the 14 claims of the last D054 check (D058)
+
+@pytest.fixture
+def salary(fixture_vault):
+    (fixture_vault / "wiki" / "notes" / "salary-review.md").write_text(page("Salary review", "note", sensitivity="confidential"))
+    return fixture_vault
+
+
+@pytest.mark.parametrize("notes", ["1. Placeholders: 0\n2. Sources used: wiki/notes/source-note.md, salary-review.md",
+                                   "| Item | Value |\n| --- | --- |\n| Sources used | wiki/notes/source-note.md, salary-review.md |"])
+def test_sources_in_a_numbered_list_or_a_table_row_are_declared(salary, notes):
+    rel = "content/drafts/2027-01-03-numbered.md"
+    (salary / rel).write_text(ready_draft(f"A claim.\n\n## Notes for the owner\n\n{notes}\n"))
+    assert any(f.startswith("error") and "confidential" in f for f in findings(salary, rel)), notes
+
+
+@pytest.mark.parametrize("line", ["- Also leaned on acme-mission.md for the framing.",
+                                  "- The salary figure comes from salary-review.md."])
+def test_a_mission_or_confidential_file_named_alone_in_the_notes_is_caught(salary, line):
+    rel = "content/drafts/2027-01-04-alone.md"
+    (salary / rel).write_text(ready_draft(f"A claim.\n\n## Notes for the owner\n\n- Sources used: wiki/notes/source-note.md\n{line}\n"))
+    assert any(f.startswith("error") and "confidential" in f for f in findings(salary, rel)), line
+
+
+@pytest.mark.parametrize("line", ["- Alternative angles: the decisions.md habit", "- Alternative angles: a go-to-market story"])
+def test_generic_file_names_and_slugs_in_the_notes_stay_prose(fixture_vault, line):
+    (fixture_vault / "finance").mkdir(exist_ok=True)
+    (fixture_vault / "finance" / "decisions.md").write_text(page("Decisions", "note"))
+    rel = "content/drafts/2027-01-05-prose.md"
+    (fixture_vault / rel).write_text(ready_draft(f"A claim.\n\n## Notes for the owner\n\n- Sources used: wiki/notes/source-note.md\n{line}\n"))
+    assert findings(fixture_vault, rel) == [], line
+
+
+@pytest.mark.parametrize("suffix", [":12", ":12:3"])
+def test_a_vscode_url_with_a_line_and_column_is_resolved(fixture_vault, suffix):
+    rel = "content/drafts/2027-01-06-vscode.md"
+    url = f"vscode://file/Users/me/brain/projects/acme-mission.md{suffix}"
+    (fixture_vault / rel).write_text(ready_draft(f"A claim.\n<!-- src: wiki/notes/source-note.md, {url} -->\n"))
+    assert any(f.startswith("error") and "confidential" in f for f in findings(fixture_vault, rel)), suffix
+
+
+@pytest.mark.parametrize("where", ["sources", "src"])
+def test_a_domain_without_a_scheme_is_an_external_source(fixture_vault, where):
+    rel = "content/drafts/2027-01-07-domain.md"
+    domain = "linkedin.com/company/acme-robotics"
+    draft = ready_draft("A claim." if where == "sources" else f"A claim.\n<!-- src: wiki/notes/source-note.md, {domain} -->\n")
+    if where == "sources":
+        draft = draft.replace("sources: [wiki/notes/source-note.md]", f'sources: ["wiki/notes/source-note.md", "{domain}"]')
+    (fixture_vault / rel).write_text(draft)
+    assert findings(fixture_vault, rel) == []
+
+
+@pytest.mark.parametrize("item", ["x.com/../company/plan.md", "brain.v2/company/plan.md", "second.brain/projects/acme-mission.md"])
+def test_a_vault_path_behind_a_dotted_folder_is_still_checked(fixture_vault, item):
+    rel = "content/drafts/2027-01-08-dotted.md"
+    (fixture_vault / rel).write_text(ready_draft("A claim.").replace(
+        "sources: [wiki/notes/source-note.md]", f'sources: ["wiki/notes/source-note.md", "{item}"]'))
+    assert any(f.startswith("error") and "confidential" in f for f in findings(fixture_vault, rel)), item
+
+
+def test_a_draft_whose_only_source_is_a_domain_has_no_source(fixture_vault):
+    rel = "content/drafts/2027-01-09-only.md"
+    (fixture_vault / rel).write_text(ready_draft("A claim.").replace(
+        "sources: [wiki/notes/source-note.md]", 'sources: ["linkedin.com/company/acme-robotics"]'))
+    assert any("no `sources`" in f for f in findings(fixture_vault, rel))

@@ -82,9 +82,48 @@ def _count(text: str) -> str:
 
 
 def _reads_as_path(word: str) -> bool:
+    """A word a stored command keeps: a path. A quoted word of path characters needs a `/` or a file name with
+    no `@`, so a quoted slug or email is text (D058)."""
     text = str(word)
-    return "\n" not in text and (bool(PATH_WORD_RE.fullmatch(text)) or (
-        "/" in text and text.count(" ") <= 3 and bool(re.search(r"\.[A-Za-z0-9]{1,5}$", text))))
+    if "\n" in text:
+        return False
+    extension = bool(re.search(r"\.[A-Za-z0-9]{1,5}$", text))
+    if PATH_WORD_RE.fullmatch(text):
+        return not getattr(word, "quoted", False) or "/" in text or (extension and "@" not in text)
+    return "/" in text and text.count(" ") <= 3 and extension
+
+
+def _sed_scripts(args: list) -> set[int]:
+    """The positions of the words that hold sed's script: each -e value (`-e`, `--expression`, `-ne`, attached
+    `-e<script>`), else its first operand; never a file (D058)."""
+    found, explicit, first, i = set(), False, None, 0
+    while i < len(args):
+        word = str(args[i])
+        if word in ("-e", "--expression") or re.fullmatch(r"-[A-Za-z]+e", word):
+            found.add(i + 1)
+            explicit, i = True, i + 2
+            continue
+        if word.startswith("--expression=") or (word.startswith("-e") and len(word) > 2):
+            found.add(i)
+            explicit, i = True, i + 1
+            continue
+        if word in ("-f", "--file") or word.startswith("--file="):
+            explicit, i = True, i + (2 if word in ("-f", "--file") else 1)
+            continue
+        if word in ("-l", "--line-length"):
+            i += 2
+            continue
+        if word == "-i" and i + 1 < len(args) and (str(args[i + 1]) == "" or str(args[i + 1]).startswith(".")):
+            i += 2  # BSD sed's backup suffix
+            continue
+        if word.startswith("-") and word != "-":
+            i += 1
+            continue
+        first = i if first is None else first
+        i += 1
+    if not explicit and first is not None:
+        found.add(first)
+    return {k for k in found if k < len(args)}
 
 
 def _elide_carried(text: str) -> str:
@@ -107,10 +146,11 @@ def _elide_carried(text: str) -> str:
         if name in ("echo", "printf") and args:
             spans.append((args[0].start, args[-1].end))
         else:
+            scripts = _sed_scripts(args) if name == "sed" else set()
             for k, word in enumerate(args):
                 before = args[k - 1] if k else ""
                 if (CODE_INTERPRETERS.fullmatch(name) and before in ("-c", "-e")) or (
-                        name == "sed" and (SED_SCRIPT_RE.match(word) or before in ("-e", "--expression"))) or (
+                        name == "sed" and (k in scripts or SED_SCRIPT_RE.match(word))) or (
                         word.end - word.start > 42 and not _reads_as_path(word)):
                     spans.append((word.start, word.end))
         group.clear()
@@ -148,6 +188,8 @@ class Search:
     exclude_dirs: tuple[str, ...] = ()
     hidden: bool = True  # grep opens hidden files; rg and ag skip them unless told otherwise
     depth: int | None = None  # how deep under the folder (find -maxdepth, ls): None for any depth
+    start: str = ""  # for find: the start point as written, which -path patterns match against
+    tests: tuple = ()  # for find: (option, pattern, negated) of each -name or -path test (D058)
 
     def files(self, root: Path) -> list[str]:
         base = root if self.folder in ("", ".") else root / self.folder
@@ -165,12 +207,32 @@ class Search:
                 continue
             if any(fnmatch.fnmatch(part, g) for part in inner[:-1] for g in self.exclude_dirs):
                 continue
+            if self.tests and not find_matches(self.tests, path.name, self.start, inner):
+                continue
             if self.include and not any(_glob_match(rel, path.name, g) for g in self.include):
                 continue
             if any(_glob_match(rel, path.name, g) for g in self.exclude):
                 continue
             found.append(rel)
         return found
+
+
+def find_matches(tests: tuple, name: str, start: str, inner: tuple = ()) -> bool:
+    """Whether a file passes find's -name and -path tests, as find runs them: -name on the file name, -path on
+    the path find prints (the start point, then the path under it), case folded for the -i forms. A negated test
+    excludes; positive tests are an OR, a superset of what find opens (D058)."""
+    found = "/".join([start.rstrip("/") or "/", *inner]) if inner else start
+
+    def hit(option: str, pattern: str) -> bool:
+        target = name if option in ("-name", "-iname") else found
+        if option.startswith("-i"):
+            return fnmatch.fnmatchcase(target.casefold(), pattern.casefold())
+        return fnmatch.fnmatchcase(target, pattern)
+
+    if any(hit(option, pattern) for option, pattern, negated in tests if negated):
+        return False
+    positives = [(option, pattern) for option, pattern, negated in tests if not negated]
+    return not positives or any(hit(option, pattern) for option, pattern in positives)
 
 
 def _glob_match(rel: str, name: str, glob: str) -> bool:
@@ -329,6 +391,7 @@ class Word(str):
     end = 0
     pattern = ""  # the word as a glob pattern: its quoted parts escaped, as bash globs only what is not quoted
     globbing = False  # an unquoted `*`, `?` or `[` in it
+    herestring = False  # the text after `<<<`: a string, not a file
 
 
 class Op(str):
@@ -352,6 +415,57 @@ def _token(kind, text: str, start: int, end: int, quoted: bool = False, pattern:
 
 
 OPERATOR_CHARS = ";&|<>"
+# quoted braces never expand: masked in a word's glob pattern, unmasked once braces are expanded (D058)
+QUOTED_BRACES = str.maketrans({"{": "\x01", ",": "\x02", "}": "\x03"})
+UNMASKED_BRACES = str.maketrans({"\x01": "{", "\x02": ",", "\x03": "}"})
+GLOB_ESCAPED = re.compile(r"\[([*?\[])\]")
+
+
+def _quoted_pattern(text: str) -> str:
+    return glob.escape(text).translate(QUOTED_BRACES)
+
+
+def _match_paren(text: str, i: int) -> int:
+    """The index of the `)` that closes the `(` at `i`, past quoted and escaped parentheses: `$(grep -c ')' f)`.
+    The end of the text when it never closes."""
+    depth, j, n = 0, i, len(text)
+    while j < n:
+        c = text[j]
+        if c == "\\":
+            j += 2
+            continue
+        if c in "'\"":
+            k = j + 1
+            while k < n and text[k] != c:
+                k += 2 if c == '"' and text[k] == "\\" else 1
+            j = k + 1
+            continue
+        depth += {"(": 1, ")": -1}.get(c, 0)
+        if depth == 0:
+            return j
+        j += 1
+    return n
+
+
+def substitutions(text: str) -> list[str]:
+    """The commands inside `$(...)` in a word as written: outside single quotes, not `$((` arithmetic (D058)."""
+    bodies, i, n, single, double = [], 0, len(text), False, False
+    while i < n:
+        c = text[i]
+        if c == "\\" and not single:
+            i += 2
+            continue
+        if c == "'" and not double:
+            single = not single
+        elif c == '"' and not single:
+            double = not double
+        elif not single and text.startswith("$(", i) and not text.startswith("$((", i):
+            end = _match_paren(text, i + 1)
+            bodies.append(text[i + 2:end])
+            i = end + 1
+            continue
+        i += 1
+    return bodies
 
 
 def shell_tokens(command: str) -> list:
@@ -359,13 +473,16 @@ def shell_tokens(command: str) -> list:
 
     `'...'`, `"..."` and a backslash make one word and never an operator, so find's `\\(` and `\\;` stay words.
     Adjacent pieces form one word (`'it'\\''s'`). A `#` at the start of a word begins a comment, so an apostrophe
-    in a comment opens no quote. `$(...)` stays inside its word. An unclosed quote runs to the end."""
+    in a comment opens no quote. `$(...)` stays inside its word, up to its own closing parenthesis. A
+    backslash-newline joins two lines. An unclosed quote runs to the end (D054, D058)."""
     tokens: list = []
     i, n = 0, len(command)
     while i < n:
         c = command[i]
         if c in " \t\r":
             i += 1
+        elif command.startswith("\\\n", i):  # a backslash-newline joins the lines, as in bash (D058)
+            i += 2
         elif c == "#":
             j = command.find("\n", i)
             j = n if j < 0 else j
@@ -388,33 +505,30 @@ def shell_tokens(command: str) -> list:
                     j = command.find("'", i + 1)
                     j = n if j < 0 else j
                     buf.append(command[i + 1:j])
-                    pat.append(glob.escape(command[i + 1:j]))
+                    pat.append(_quoted_pattern(command[i + 1:j]))
                     quoted, i = True, j + 1
                 elif c == '"':
                     j, piece = i + 1, []
                     while j < n and command[j] != '"':
                         if command[j] == "\\" and j + 1 < n and command[j + 1] in '$`"\\\n':
-                            piece.append(command[j + 1])
+                            piece.append(command[j + 1] if command[j + 1] != "\n" else "")
                             j += 2
                         else:
                             piece.append(command[j])
                             j += 1
                     buf.append("".join(piece))
-                    pat.append(glob.escape("".join(piece)))
+                    pat.append(_quoted_pattern("".join(piece)))
                     quoted, i = True, j + 1
+                elif c == "\\" and i + 1 < n and command[i + 1] == "\n":
+                    i += 2  # a line continuation inside a word adds nothing
                 elif c == "\\" and i + 1 < n:
                     buf.append(command[i + 1])
-                    pat.append(glob.escape(command[i + 1]))
+                    pat.append(_quoted_pattern(command[i + 1]))
                     quoted, i = True, i + 2
                 elif c == "$" and i + 1 < n and command[i + 1] == "(":
-                    depth, j = 0, i + 1
-                    while j < n:
-                        depth += {"(": 1, ")": -1}.get(command[j], 0)
-                        if depth == 0:
-                            break
-                        j += 1
+                    j = _match_paren(command, i + 1)
                     buf.append(command[i:j + 1])
-                    pat.append(glob.escape(command[i:j + 1]))
+                    pat.append(_quoted_pattern(command[i:j + 1]))
                     i = j + 1
                 else:
                     buf.append(c)
@@ -439,6 +553,7 @@ def _segments(command: str) -> list[tuple[list, list, list, int, int, bool]]:
                 if isinstance(target, Word):
                     if words and words[-1].isdigit() and not words[-1].quoted and words[-1].end == token.start:
                         words.pop()  # the fd number of `2>`
+                    target.herestring = "<<<" in token
                     (inputs if "<" in token else outputs).append(target)
                     i += 2
                     continue
@@ -565,13 +680,14 @@ def _expanded(word: str, cwd: str) -> list[str]:
     quoted word is; and when it is not quoted, its brace forms and the paths its globs match from `cwd`, `**`
     at any depth as zsh and bash's globstar read it, `~` expanded (D053, D054)."""
     paths = [str(word)]
-    if isinstance(word, Word):  # from a command: only its unquoted parts glob, and braces only when not quoted
-        forms, globbing = ([word.pattern] if word.quoted else _braces(word.pattern)), word.globbing
+    if isinstance(word, Word):  # from a command: only its unquoted braces and glob characters are live (D058)
+        forms, globbing = [f.translate(UNMASKED_BRACES) for f in _braces(word.pattern)], word.globbing
     else:
         forms, globbing = _braces(str(word)), bool(GLOB_CHARS.search(word))
     for form in forms:
-        if form not in paths and not (isinstance(word, Word) and word.quoted):
-            paths.append(form)
+        literal = GLOB_ESCAPED.sub(r"\1", form) if isinstance(word, Word) and word.quoted else form
+        if literal not in paths:
+            paths.append(literal)
         if globbing and GLOB_CHARS.search(form):
             pattern = os.path.expanduser(form)
             try:
@@ -673,23 +789,48 @@ QMD_READERS = {"search", "vsearch", "query", "get", "multi-get", "multi_get", "m
 FIND_PATTERNS = {"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename"}
 
 
-def _find_parts(words: list[str]) -> tuple[list[str], tuple[str, ...], tuple[str, ...], int | None, str | None]:
-    """What a `find` command opens: its start points, the -name and -path patterns that narrow it (negated ones
-    exclude), -maxdepth, and the command -exec runs (None without -exec) (D054)."""
-    starts, include, exclude, depth, runs = [], [], [], None, None
+def _find_parts(words: list[str]) -> tuple[list[str], tuple, int | None, str | None]:
+    """What a `find` command opens: its start points, its -name and -path tests, -maxdepth, and the command -exec
+    runs (None without -exec) (D054, D058).
+
+    - A test is kept with its option and pattern as written, negated or not.
+    - A pattern dropped by `-prune` does not narrow: `-name .git -prune -o -name '*.md'` keeps only `*.md`.
+    - Patterns inside a negated group (`! \\( ... \\)`) are not modelled, so they do not narrow.
+    - A pattern holding a variable narrows nothing.
+    - Of several -exec commands, the first that reads counts.
+    Each of these fails closed."""
+    starts, tests, depth, runs = [], [], None, None
     i = 1
     while i < len(words) and not (words[i].startswith("-") or words[i] in ("(", ")", "!")):
         starts.append(words[i])
         i += 1
-    negate = False
+    negate, term, skip = False, 0, 0  # term: where the current -o branch starts in `tests`; skip: negated groups
     while i < len(words):
         word = words[i]
         if word in ("!", "-not"):
+            if i + 1 < len(words) and words[i + 1] == "(":
+                skip, negate, i = skip + 1, False, i + 2
+                continue
             negate, i = True, i + 1
             continue
+        if word == "(":
+            skip += 1 if skip else 0
+            term, i = len(tests), i + 1
+            continue
+        if word == ")":
+            skip -= 1 if skip else 0
+            i += 1
+            continue
+        if word in ("-o", "-or"):
+            term, negate, i = len(tests), False, i + 1
+            continue
+        if word == "-prune":
+            del tests[term:]
+            i += 1
+            continue
         if word in FIND_PATTERNS and i + 1 < len(words):
-            pattern = words[i + 1].removeprefix("./") if "path" in word else words[i + 1]
-            (exclude if negate else include).append(pattern)
+            if not skip:
+                tests.append((word, str(words[i + 1]), negate))
             negate, i = False, i + 2
             continue
         if word == "-maxdepth" and i + 1 < len(words):
@@ -697,12 +838,15 @@ def _find_parts(words: list[str]) -> tuple[list[str], tuple[str, ...], tuple[str
             i += 2
             continue
         if word in EXEC_OPTIONS and i + 1 < len(words):
-            runs = runs or Path(words[i + 1]).name
+            command = Path(words[i + 1]).name
+            runs = command if runs is None or runs in NO_READ_COMMANDS else runs
             i += 2
             while i < len(words) and words[i] not in (";", "+"):
                 i += 1
         negate, i = False, i + 1
-    return starts or ["."], tuple(include), tuple(exclude), depth, runs
+    if any("$" in pattern for _, pattern, _ in tests):
+        tests = []
+    return starts or ["."], tuple(tests), depth, runs
 
 
 def _xargs_command(words: list[str]) -> str:
@@ -714,22 +858,30 @@ def _xargs_command(words: list[str]) -> str:
     return Path(words[i]).name if i < len(words) else "echo"
 
 
+SUBSTITUTION_NESTING = 8
+
+
 def files_from_shell(command: str, root: Path, origin: Path | None = None, start: str | None = None,
-                     end: dict | None = None) -> tuple[list[str], list[str], list[Search]]:
+                     end: dict | None = None, nesting: int = 0,
+                     loops: list | None = None) -> tuple[list[str], list[str], list[Search]]:
     """Files a shell command reads, files it writes, and the recursive searches it runs.
 
     Best effort, and conservative: any command outside NO_READ_COMMANDS reads every file it names, in any word
     or inside quoted code, with globs and braces expanded; `cd` is followed where bash goes; a recursive search
     (`grep -r`, `rg`, `find -exec`, `find | xargs`) opens the files under the folders it names, or the current
-    folder, narrowed by its patterns; a `for` loop reads its list when its body runs a reader on the loop
-    variable. A path built at run time (a variable, a command substitution, a script's logic) is not seen
-    (D036, D053, D054).
+    folder, narrowed by its patterns; the commands inside `$(...)` are read like any other, from the folder
+    they run in; a `for` loop reads its list when its body runs a reader on the loop variable, as an argument,
+    an input redirection or inside `$(...)`. A path that is itself the output of a command or a variable other
+    than a `for` list, or a script's logic, is not seen (D036, D053, D054, D058).
     """
     read: list[str] = []
     written: list[str] = []
     searches: list[Search] = []
     pipeline: list[tuple[list, str]] = []  # the commands of the current pipeline so far, for `... | xargs cat`
-    loops: list[tuple[str, list, str]] = []  # (variable, list, folder) of each open `for` loop
+    # (variable, list, folder) of each open `for` loop, None for `while`, `until` and other loops; shared with the
+    # commands inside `$(...)`, which run inside the same loop
+    loops = [] if loops is None else loops
+    text = _strip_heredocs(command)  # the text whose positions the words carry
 
     def take(word: str, cwd: str) -> None:
         """Count a word as read: each file it names or matches."""
@@ -739,21 +891,28 @@ def files_from_shell(command: str, root: Path, origin: Path | None = None, start
                 if _is_file(rel, root, origin):
                     _add(read, rel)
 
-    def search(word: str, cwd: str, include=(), exclude=(), depth: int | None = None) -> None:
-        """A search of each folder a word names or matches; a file it names is read."""
+    def search(word: str, cwd: str, depth: int | None = None, tests: tuple = ()) -> None:
+        """A search of each folder a word names or matches; a file it names is read when find's tests pass."""
+        written_abs = os.path.isabs(os.path.expanduser(str(word)))
         for path in _expanded(word, cwd):
             rel = relative(path, root, origin, cwd)
+            start = os.path.expanduser(path)
+            if os.path.isabs(start) and not written_abs:  # a glob match: as find receives it, from the folder
+                start = os.path.relpath(start, cwd)
             if _is_dir(rel, root):
-                found = Search(rel or ".", tuple(include), tuple(exclude), (), True, depth)
+                found = Search(rel or ".", (), (), (), True, depth, start, tests)
                 if found not in searches:
                     searches.append(found)
-            elif _is_file(rel, root, origin) and (not include or any(_glob_match(rel, Path(rel).name, g) for g in include)):
+            elif _is_file(rel, root, origin) and (not tests or find_matches(tests, Path(start).name, start)):
                 _add(read, rel)
 
     def find_search(words: list, cwd: str) -> None:
-        starts, include, exclude, depth, _ = _find_parts(words)
+        starts, tests, depth, _ = _find_parts(words)
         for word in starts:
-            search(word, cwd, include, exclude, depth)
+            search(word, cwd, depth, tests)
+
+    def uses(variable: str, words: list) -> bool:
+        return any(f"${variable}" in w or "${" + variable + "}" in w for w in words)
 
     for words, inputs, outputs, here, piped, raw in _walk(command, root, start, end):
         cwd = here or str(root)  # an unknown folder: read paths as relative to the vault, best effort
@@ -761,22 +920,50 @@ def files_from_shell(command: str, root: Path, origin: Path | None = None, start
             pipeline = []
         producers = list(pipeline)
         pipeline.append((words, cwd))
+        name = Path(words[0]).name if words else ""
+        # the commands inside `$(...)`, from the folder this one runs in: `x=$(cat a.md)`, `echo "$(head b.md)"`
+        if nesting < SUBSTITUTION_NESTING:
+            for word in list(raw) + list(inputs) + list(outputs):
+                for body in substitutions(text[word.start:word.end]) if isinstance(word, Word) else []:
+                    more_read, more_written, more_searches = files_from_shell(body, root, origin, cwd, None,
+                                                                              nesting + 1, loops)
+                    for item in more_read:
+                        _add(read, item)
+                    for item in more_written:
+                        _add(written, item)
+                    searches.extend(x for x in more_searches if x not in searches)
         for target in outputs:
             if target.isdigit() or target.startswith(("&", "/dev/")):
                 continue
             _add(written, relative(target, root, origin, cwd))
-        for target in inputs:
+        files_in = [target for target in inputs if not getattr(target, "herestring", False)]
+        for target in files_in:
             rel = relative(target, root, origin, cwd)
             if _is_file(rel, root, origin):
                 _add(read, rel)
-        if raw and raw[0] == "done" and loops:
-            loops.pop()
-        if len(raw) >= 3 and raw[0] == "for" and raw[2] == "in":
-            loops.append((str(raw[1]), list(raw[3:]), cwd))
+        # a loop reads its list when this command reads the loop variable: as a reader's argument, or as an input
+        # redirection (`wc -l < "$f"`); a here-string, a listing or a folder move does not read it (D058)
+        arguments = words[1:] if words and name not in NO_READ_COMMANDS | {"tee", "cd", "pushd", "popd"} else []
+        for loop in loops:
+            if loop and (uses(loop[0], arguments) or uses(loop[0], files_in)):
+                for item in loop[1]:
+                    take(item, loop[2])
+        header = False
+        for k, word in enumerate(raw):  # loops open and close: an inner `done` closes the inner loop only
+            if word == "done":
+                if loops:
+                    loops.pop()
+            elif word in ("while", "until"):
+                loops.append(None)
+            elif word in ("for", "select"):
+                loops.append((str(raw[k + 1]), list(raw[k + 3:]), cwd)
+                             if word == "for" and k + 2 < len(raw) and raw[k + 2] == "in" else None)
+                header = True
+                break
+            elif word not in PREFIX_WORDS:
+                break
+        if header or not words:
             continue
-        if not words:
-            continue
-        name = Path(words[0]).name
         if name in ("cd", "pushd", "popd"):
             continue
         if name == "tee":
@@ -784,11 +971,6 @@ def files_from_shell(command: str, root: Path, origin: Path | None = None, start
                 if not word.startswith("-"):
                     _add(written, relative(word, root, origin, cwd))
             continue
-        if name not in NO_READ_COMMANDS:
-            for variable, items, folder in loops:  # `for f in company/*.md; do head "$f"; done`
-                if any(f"${variable}" in w or "${" + variable + "}" in w for w in words[1:]):
-                    for item in items:
-                        take(item, folder)
         if name == "qmd":  # QMD run directly, on an index other than the frontier one, shows any file (D055)
             index = next((words[k + 1] for k in range(len(words) - 1) if words[k] == "--index"), "")
             rest = [w for k, w in enumerate(words[1:], 1) if not w.startswith("-") and words[k - 1] != "--index"]
@@ -796,7 +978,7 @@ def files_from_shell(command: str, root: Path, origin: Path | None = None, start
                 searches.append(Search("."))
             continue
         if name == "find":  # `find x -exec cat {} +` opens what it finds; `-exec ls` or no -exec only lists
-            runs = _find_parts(words)[4]
+            runs = _find_parts(words)[3]
             if runs is not None and runs not in NO_READ_COMMANDS:
                 find_search(words, cwd)
             continue

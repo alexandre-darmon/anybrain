@@ -739,3 +739,99 @@ def test_a_non_ascii_digit_after_maxdepth_is_not_a_crash(vault):
 def test_a_long_assignment_in_front_of_a_command_is_not_stored():
     shown = t.shown_command("MSG='SECRET-PROMPT-WORDS and a long message for the commit' git commit -m \"$MSG\"")
     assert "SECRET-PROMPT-WORDS" not in shown and shown.endswith('git commit -m "$MSG"')
+
+
+# ---------------------------------------------------------------- the 14 claims of the last D054 check (D058)
+
+@pytest.mark.parametrize("command", [
+    "x=$(cat company/q3.md)", "echo $(cat company/q3.md)", 'echo "$(head -1 company/q3.md)"',
+    "n=$(wc -l < company/q3.md)", "TEXT=$(head -50 company/q3.md); echo \"$TEXT\" | wc -l",
+    "cd company; x=$(cat q3.md)",
+])
+def test_a_reader_inside_a_command_substitution_is_seen(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+@pytest.mark.parametrize("command", ["echo '$(cat company/q3.md)'", "echo $((1 + 2))", "x=$(ls company)",
+                                     "b=$(basename company/q3.md .md)"])
+def test_a_substitution_that_reads_nothing_adds_nothing(deep, command):
+    assert local(deep, command) == [], command
+
+
+@pytest.mark.parametrize("command", [
+    r"find company -name '*.md' -exec echo '== {}' \; -exec cat {} \;",
+    r"find company -type f -exec ls -la {} \; -exec cat {} \;",
+])
+def test_find_reads_when_any_exec_reads(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+@pytest.mark.parametrize("command", ["find . -path '*/company/*' -exec cat {} +", "find . -wholename '*/finance/*.csv' -exec cat {} +",
+                                     "find finance -iname '*HOLDINGS*' -exec cat {} +", r"find . -iname 'Q3.MD' -exec cat {} \;",
+                                     r"find . ! \( -name 'index.md' -o -name 'log.md' \) -type f -exec cat {} +"])
+def test_find_tests_match_the_way_find_runs_them(deep, command):
+    assert local(deep, command), command
+
+
+@pytest.mark.parametrize("command", ["find . -name .git -prune -o -name '*.py' -exec cat {} +",
+                                     "find . -path ./.obsidian -prune -o -name '*.py' -print | xargs cat",
+                                     "find . -name 'pricing.md' -exec cat {} +"])
+def test_a_find_narrowed_away_from_local_files_reads_none(deep, command):
+    assert local(deep, command) == [], command
+
+
+@pytest.mark.parametrize("command", ['for f in company/*.md; do wc -w < "$f"; done',
+                                     'for f in company/*.md; do echo "$f: $(head -1 "$f")"; done',
+                                     'for f in company/*.md; do n=$(wc -l < "$f"); echo "$f $n"; done',
+                                     'for f in company/*.md; do while read -r l; do echo "$l"; done < "$f"; done',
+                                     'for f in company/*.md; do for ((i=0;i<1;i++)); do :; done; wc -l < "$f"; done'])
+def test_a_loop_reading_its_variable_through_a_redirection_or_a_substitution_reads_its_list(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+@pytest.mark.parametrize("command", ['for f in company/*.md; do echo "== $f"; done',
+                                     'for f in company/*.md; do b=$(basename "$f" .md); echo "$b"; done',
+                                     'for f in company/*.md; do n=$(cut -d/ -f2 <<< "$f"); echo "$n"; done',
+                                     'for f in company/*.md; do echo x | tee -a "$f"; done',
+                                     '{ for f in company/*.md; do echo "$f"; done; }'])
+def test_a_loop_that_only_lists_or_writes_reads_nothing(deep, command):
+    assert local(deep, command) == [], command
+
+
+@pytest.mark.parametrize("command", ['cat "company"/{q3,missing}.md', 'cat company/{q3,missing}".md"'])
+def test_unquoted_braces_expand_next_to_a_quoted_part(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+@pytest.mark.parametrize("command", ["find company -type f | \\\n  xargs cat", "LC_ALL=C \\\n  grep -rn Acme company",
+                                     "ls && \\\n  grep -rn Acme company", "true && \\\n  cd company && cat q3.md"])
+def test_a_line_continuation_joins_the_lines(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+@pytest.mark.parametrize("command", ["n=$(grep -c ')' wiki/index.md); cat company/q3.md",
+                                     'd=$(date "+%a (%d"); grep -rn Acme company'])
+def test_a_quoted_paren_inside_a_substitution_does_not_end_it(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+@pytest.mark.parametrize("command, secret", [
+    ("git commit -m 'what-is-my-salary-at-acme-and-should-i-ask-for-a-raise-now'", "salary"),
+    ("git checkout -b 'owner-asks-whether-to-leave-acme-for-the-startup-offer'", "leave-acme"),
+    ("grep -rn 'Acme.renewal.at.140k.was.approved.by.the.board.on.tuesday' company/", "140k"),
+    ("sed -n '/leave Acme in March/p' journal/2026-11-03.md", "Acme"),
+    ("sed -i '/^- ask: my salary at Acme/d' log.md", "salary"),
+    ("sed -i '3a I will leave Acme in March' journal/x.md", "Acme"),
+    ("sed -i '/Acme/s/140k/150k/' me/profile.md", "140k"),
+    ("sed -e '/Acme/d' -e 's/a/b/' me/profile.md", "Acme"),
+])
+def test_text_in_slugs_patterns_and_sed_scripts_is_not_stored(command, secret):
+    shown = t.shown_command(command)
+    assert secret not in shown, shown
+
+
+@pytest.mark.parametrize("command", ["sed -n '1,5p' me/profile.md", "sed -f fix.sed wiki/index.md",
+                                     "cat 'raw/highlights/the-snow-leopard-highlights.md'"])
+def test_files_stay_in_a_stored_command(command):
+    shown = t.shown_command(command)
+    assert shown.split()[-1].strip("'") in ("me/profile.md", "wiki/index.md", "raw/highlights/the-snow-leopard-highlights.md"), shown

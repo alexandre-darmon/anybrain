@@ -873,3 +873,28 @@ The rest were forms D053 did not cover.
   - `lint --schema` rejects a description over 120 characters.
   - PRD 11.1 and 15.4 give the limit and the 80-to-100 target, and so do the vault's `AGENTS.md` and the `ingest` skill, which write descriptions; the `migrate` skill writes pages by the `ingest` method.
   - Every description in `vault.example` already fits.
+
+## D058 · The 14 claims left over from the check of D054
+
+The last check of D054 stopped at a usage limit before its verifiers ran (D055). Its 14 remaining claims were each verified by two independent judges on `main`: all 14 hold (2 high, 9 medium, 3 low). Where a judge proposed a narrower fix, that fix was taken.
+
+- **Reading files out of shell commands.**
+  - Command substitution `$(...)` is read again, at any depth up to 8 and in every word of a command, including an assignment (`x=$(cat company/admin.md)`). A quoted or escaped paren inside it no longer swallows the rest of the command. `$((...))` is arithmetic and reads nothing.
+  - A `for` loop reads its list when its body uses the loop variable through `<` or `$(...)`, not only as an argument. A body that only lists (`ls`, `echo`, `cd`) still reads nothing.
+  - `find`: any `-exec` that runs a reader decides, not only the first. `-path`, `-ipath`, `-wholename` match the path from the start point, `-iname` ignores case, a negated group `! \( ... \)` excludes, and `-prune` drops the tests of its branch. When a test holds a variable, find keeps none of its tests, which widens the search.
+  - A brace list expands when another part of the word is quoted (`"company"/{a,b}.md`); braces inside quotes stay literal.
+  - A backslash at the end of a line joins the two lines, as bash does, so the next command's name is not lost.
+- **Storing commands.**
+  - Every sed script is replaced by its length, whatever its form: address ranges (`108,121p`), patterns (`'/## Key/,$p'`), print, delete, insert and change, given with `-e`, `--expression=` or as the first operand.
+  - A quoted word that looks like a path is kept only with a `/` or a file extension; any other long quoted word is replaced by its length.
+- **Content checks.**
+  - "Sources used" written as a numbered item (`1. Sources used:`) or in a table row (`| Sources used | ... |`) is scanned strictly again.
+  - A mission or confidential page named by its file name alone (`acme-mission.md`) in the notes resolves and blocks `ready`. A name without an extension stays prose.
+  - `vscode://file/...:12:3` resolves to the file: the line and column after the extension are dropped.
+  - A domain written without a scheme (`example.com/pricing`) in `sources` or a `src` comment is an external page. It is first resolved in the vault, so a vault file with a dot in its name is still checked.
+- **Differential test.** The new code and `main` read the same 8,149 shell commands taken from this machine's transcripts:
+  - no command raised an error;
+  - no local-only read was lost; 8 were gained, each a real read (`$(grep -rl ...)`, a negated find group, `find -exec`);
+  - one read was lost, `index.md` inside `MF_BASH="cp index.md ..."`, which is a variable's value and runs nothing;
+  - 1,973 stored commands changed. Each change replaces a sed script by its length; none shows text the old code hid.
+- **Known limits, for a later round.** Backticks (`` `cat x` ``) and substitutions inside an unquoted here-document body are not read. A table whose header row says "Sources used" and whose sources sit in the rows below is scanned with the notes' slack. A prose word such as "Me/You" in a source item still fails closed (D054).
