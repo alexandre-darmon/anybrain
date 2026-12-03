@@ -6,14 +6,17 @@ holds file content, the answer text or the prompt. `anybrain trace show` prints 
 """
 from __future__ import annotations
 
+import bisect
 import datetime as _dt
 import fnmatch
+import functools
 import glob
 import json
 import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple
 
 from . import vault as v
 
@@ -53,21 +56,41 @@ SHOWN_LIMIT = 500  # characters of a stored shell command; reads and writes are 
 def shown_command(command: str) -> str:
     """A shell command as a trace stores it (22.5: a trace never holds file content or the owner's words):
     the body of every here-document replaced by its line count, the text the command carries replaced by its
-    length (`_elide_carried`), and the rest cut at 500 characters (D052, D053, D054)."""
-    lines, kept, i = str(command or "").split("\n"), [], 0
+    length (`_elide_carried`), and the rest cut at 500 characters (D052, D053, D054).
+
+    A line is hidden when bash reads it as a body (`_scan`, D059: `<<$'EOF'`, a delimiter indented in the body)
+    or when the line-based reading of D052 does (a `<<` it finds in a quoted word): either is enough."""
+    command = str(command or "")
+    lines = command.split("\n")
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line) + 1)
+    hidden: set[int] = set()
+    for heredoc in _scan(command).heredocs:
+        if heredoc.newline >= 0:
+            first = bisect.bisect_left(offsets, heredoc.start)
+            last = bisect.bisect_left(offsets, heredoc.stop) if heredoc.closed else len(lines)
+            hidden.update(range(first, last))
+    i = 0
     while i < len(lines):
-        line = lines[i]
-        kept.append(line)
-        delimiters = heredoc_delimiters(line)
+        delimiters = heredoc_delimiters(lines[i])
         i += 1
         for delimiter in delimiters:
-            body_start = i
             while i < len(lines) and lines[i].strip() != delimiter:
+                hidden.add(i)
                 i += 1
-            kept.append(f"[{i - body_start} line(s)]")
-            if i < len(lines):
-                kept.append(lines[i])
             i += 1
+    kept, run = [], 0
+    for k, line in enumerate(lines):
+        if k in hidden:
+            run += 1
+            continue
+        if run:
+            kept.append(f"[{run} line(s)]")
+            run = 0
+        kept.append(line)
+    if run:
+        kept.append(f"[{run} line(s)]")
     text = _elide_carried("\n".join(kept))
     return text if len(text) <= SHOWN_LIMIT else text[:SHOWN_LIMIT] + f" [{len(text) - SHOWN_LIMIT} more characters]"
 
@@ -126,12 +149,14 @@ def _sed_scripts(args: list) -> set[int]:
     return {k for k in found if k < len(args)}
 
 
-def _elide_carried(text: str) -> str:
+def _elide_carried(text: str, nesting: int = 0) -> str:
     """Replace the text a command carries, read with the shell's own quoting (D053, D054):
     - what `echo` and `printf` print, a here-string, an interpreter's `-c` or `-e` code, a sed script;
     - a comment;
     - any other word over 40 characters that does not read as a path.
-    Redirection targets and paths stay, so a stored command still says what it touched."""
+    The commands inside the `$(...)` and backticks of a word that stays are read the same way, so
+    `` x=`ls; echo note` `` keeps no note (D059). Redirection targets and paths stay, so a stored command still
+    says what it touched."""
     tokens = shell_tokens(text)
     spans: list[tuple[int, int]] = []
     group: list = []
@@ -143,6 +168,8 @@ def _elide_carried(text: str) -> str:
                 spans.append((word.start, word.end))
         name = Path(words[0]).name if words else ""
         args = words[1:]
+        if words and words[0].end - words[0].start > 42 and re.search(r"\s", str(words[0])):
+            spans.append((words[0].start, words[0].end))  # a long command word with a space is text: `Don't ...` (D059)
         if name in ("echo", "printf") and args:
             spans.append((args[0].start, args[-1].end))
         else:
@@ -173,8 +200,18 @@ def _elide_carried(text: str) -> str:
             group.append(token)
         i += 1
     flush()
-    for start, end in sorted(spans, reverse=True):
-        text = text[:start] + _count(text[start:end]) + text[end:]
+    edits = [(start, end, _count(text[start:end])) for start, end in spans]
+    for token in tokens if nesting < SUBSTITUTION_NESTING else []:
+        if not isinstance(token, Word) or any(start < token.end and token.start < end for start, end in spans):
+            continue
+        for a, b, kind, _ in _scan(text[token.start:token.end]).substitutions:
+            inner_start, inner_end = token.start + a + (2 if kind == "$" else 1), min(token.start + b - 1, token.end)
+            inner = text[inner_start:inner_end]
+            shown = _elide_carried(inner, nesting + 1)
+            if shown != inner:
+                edits.append((inner_start, inner_end, shown))
+    for start, end, shown in sorted(edits, reverse=True):
+        text = text[:start] + shown + text[end:]
     return text
 
 
@@ -342,7 +379,8 @@ def _add(items: list[str], value: str) -> None:
         items.append(value)
 
 
-# <<EOF, <<-EOF, <<'EOF', <<"END OF PAGE", <<\EOF; not a here-string (<<<)
+# <<EOF, <<-EOF, <<'EOF', <<"END OF PAGE", <<\EOF; not a here-string (<<<). The line-based reading of D052, kept
+# only as a floor for what a stored command hides (shown_command)
 HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(?:(['\"])(.+?)\1|\\?([A-Za-z_][\w.-]*))")
 
 
@@ -350,36 +388,313 @@ def heredoc_delimiters(line: str) -> list[str]:
     return [m.group(2) or m.group(3) for m in HEREDOC_RE.finditer(line)]
 
 
-INTERPRETERS = re.compile(r"(?<![\w.-])(?:ba|z|da|k|fi)?sh\b|python[\d.]*|node|ruby|perl|php|osascript|R(?:script)?\b|"
-                          r"deno|bun|lua|tclsh|awk|xargs|eval|source|\.\s")
+@dataclass
+class Heredoc:
+    """A here-document as bash reads it (D059): its `<<` at `op`, its delimiter, and its body, the raw lines from
+    `start` up to its delimiter line at `stop` (the end of the command when no line ends it)."""
+    op: int
+    delimiter: str
+    quoted: bool  # a part of the delimiter word is quoted: bash keeps the body as text
+    strip: bool  # `<<-`: leading tabs are removed from the body and from the delimiter line
+    depth: int  # 0 at the top of the command, more inside `$(...)` or backticks
+    command: int  # where the simple command it belongs to starts
+    newline: int = -1  # the line break after which its body starts; -1 when the command ends first
+    start: int = 0
+    stop: int = 0
+    closed: bool = False
+
+
+@dataclass
+class Scan:
+    heredocs: list[Heredoc]
+    substitutions: list[tuple[int, int, str, bool]]  # (start, end, "$" or "`", inside double quotes), not nested
+    end: int  # in a "sub" scan, the `)` that closes it, else the end of the text
+
+
+WORD_BREAKS = " \t\n;&|()<>"
+
+
+def _delimiter(text: str, j: int) -> tuple[str, bool, int]:
+    """The delimiter of a here-document whose word starts at `j`, after quote removal, whether a part of the word
+    is quoted, and where the word ends: `<<E"OF"`, `<<\\EOF` and `<<$'EOF'` all end at a line `EOF` (D059)."""
+    n, parts, quoted = len(text), [], False
+    while j < n and text[j] not in WORD_BREAKS:
+        c = text[j]
+        if c == "$" and j + 1 < n and text[j + 1] in "'\"":
+            j += 1  # $'...' and $"..." are quoted words
+        elif c == "'":
+            k = text.find("'", j + 1)
+            k = n if k < 0 else k
+            parts.append(text[j + 1:k])
+            quoted, j = True, k + 1
+        elif c == '"':
+            k, piece = j + 1, []
+            while k < n and text[k] != '"':
+                if text[k] == "\\" and k + 1 < n and text[k + 1] in '$`"\\':
+                    k += 1
+                piece.append(text[k])
+                k += 1
+            parts.append("".join(piece))
+            quoted, j = True, k + 1
+        elif c == "\\" and j + 1 < n:
+            parts.append(text[j + 1])
+            quoted, j = True, j + 2
+        else:
+            parts.append(c)
+            j += 1
+    return "".join(parts), quoted, j
+
+
+def _scan(text: str, i: int = 0, context: str = "code") -> Scan:
+    """Read a command as bash parses it, far enough to know where its here-documents and its command
+    substitutions are (D059). Quotes, `$'...'`, comments, `$(...)`, backticks and `$((...))` are followed, so a
+    `<<` inside quotes, a comment or arithmetic opens nothing. A here-document's body is taken as raw lines after
+    the line break that ends its `<<` line, also inside `$(...)`, up to the line that is exactly its delimiter
+    (after leading tabs for `<<-`): an apostrophe, a backtick or a `)` in a body is text.
+
+    `context` is what `text[i:]` is: "code", "body" (an unquoted here-document body, where only `\\`, `$(` and
+    backticks are special) or "sub" (what follows a `$(`: the scan stops at the `)` that closes it). The contents
+    of backticks are skipped up to the closing backtick, as bash reads them before parsing them."""
+    n = len(text)
+    stack, opened, depths, starts = [context], [i], [0], [i]
+    heredocs: list[Heredoc] = []
+    pending: list[Heredoc] = []
+    found: list[tuple[int, int, str, bool]] = []
+
+    def push(kind: str, at: int) -> None:
+        stack.append(kind)
+        opened.append(at)
+        depths.append(0)
+        starts.append(at + 2 if kind == "sub" else at + 1)
+
+    def pop() -> int:
+        stack.pop()
+        depths.pop()
+        starts.pop()
+        return opened.pop()
+
+    def close(at: int, kind: str) -> None:  # a substitution ends at `at`
+        start = pop()
+        if stack and context != "sub" and not any(k in ("sub", "bt", "arith") for k in stack[1:]):
+            found.append((start, at + 1, kind, stack[-1] == "dq"))
+
+    while i < n:
+        c, top = text[i], stack[-1]
+        if top == "sq":
+            if c == "'":
+                pop()
+            i += 1
+            continue
+        if c == "\\":
+            i += 2
+            continue
+        if top == "ansi":
+            if c == "'":
+                pop()
+            i += 1
+            continue
+        if top == "bt":
+            if c == "`":
+                close(i, "`")
+            i += 1
+            continue
+        if c == "`" and _backtick_end(text, i) > 0:
+            push("bt", i)
+            i += 1
+            continue
+        if text.startswith("$((", i):
+            push("arith", i)
+            i += 3
+            continue
+        if text.startswith("$(", i):
+            push("sub", i)
+            i += 2
+            continue
+        if top == "dq":
+            if c == '"':
+                pop()
+        elif top == "arith":
+            if c == "(":
+                depths[-1] += 1
+            elif c == ")":
+                if depths[-1] == 0 and text.startswith("))", i):
+                    pop()
+                    i += 2
+                    continue
+                depths[-1] = max(0, depths[-1] - 1)
+        elif top in ("code", "sub"):
+            if c == "'":
+                push("sq", i)
+            elif text.startswith("$'", i):
+                push("ansi", i)
+                i += 2
+                continue
+            elif c == '"':
+                push("dq", i)
+            elif c == "#" and (i == 0 or text[i - 1] in WORD_BREAKS):
+                j = text.find("\n", i)
+                i = n if j < 0 else j
+                continue
+            elif text.startswith("<<<", i):
+                i += 3
+                continue
+            elif text.startswith("<<", i):
+                j = i + 2
+                strip = text.startswith("-", j)
+                j += strip
+                while j < n and text[j] in " \t":
+                    j += 1
+                delimiter, quoted, j = _delimiter(text, j)
+                if delimiter or quoted:
+                    pending.append(Heredoc(i, delimiter, quoted, strip, sum(k in ("sub", "bt") for k in stack),
+                                           starts[-1]))
+                i = max(j, i + 2)
+                continue
+            elif c == "(":
+                depths[-1] += top == "sub"
+                starts[-1] = i + 1
+            elif c == ")":
+                if top == "sub" and depths[-1] == 0:
+                    close(i, "$")
+                    if not stack:
+                        return Scan(heredocs + pending, found, i)
+                elif top == "sub":
+                    depths[-1] -= 1
+                starts[-1] = i + 1
+            elif c in ";&|":
+                starts[-1] = i + 1
+            elif c == "\n" and pending:
+                pos = i + 1
+                for heredoc in pending:
+                    heredoc.newline, heredoc.start = i, pos
+                    while pos < n:
+                        eol = text.find("\n", pos)
+                        eol = n if eol < 0 else eol
+                        line = text[pos:eol]
+                        if (line.lstrip("\t") if heredoc.strip else line) == heredoc.delimiter:
+                            heredoc.stop, heredoc.closed, pos = pos, True, min(eol + 1, n)
+                            break
+                        pos = eol + 1
+                    else:
+                        heredoc.stop = pos = n
+                    heredocs.append(heredoc)
+                pending.clear()
+                starts[-1] = i = pos
+                continue
+            elif c == "\n":
+                starts[-1] = i + 1
+        i += 1
+    if context == "code":  # a `$(` that never closes runs to the end, so the rest is still read
+        for k in range(1, len(stack)):
+            if stack[k] in ("bt", "arith"):
+                break
+            if stack[k] == "sub":
+                found.append((opened[k], n + 1, "$", stack[k - 1] == "dq"))
+                break
+    for heredoc in pending:
+        heredoc.start = heredoc.stop = n
+    return Scan(heredocs + pending, found, n)
+
+
+# a command name as a word of its own: not `sources.md`, `nodes.md`, `$R/x` or `R=1`; a `.` that sources a file, not
+# the `. ` of a sentence or of `cp -r a/. b` (D059)
+NAME_BEFORE, NAME_AFTER = r"(?<![\w.$-])", r"(?![\w.=-])"
+DOT_SOURCE = r"|(?<![^\s;&|({`])\.(?=\s)"
+INTERPRETERS = re.compile(NAME_BEFORE + r"(?:(?:ba|z|da|k|fi)?sh|python[\d.]*|node|ruby|perl|php|osascript|"
+                          r"R(?:script)?|deno|bun|lua|tclsh|awk|xargs|eval|source)" + NAME_AFTER + DOT_SOURCE)
 DATA_SINKS = {"cat", "tee"}
+SHELL_RUNNERS = re.compile(NAME_BEFORE + r"(?:(?:ba|z|da|k|fi)?sh|eval|source)" + NAME_AFTER + DOT_SOURCE)  # its shells
+CODE_NAMES = r"python[\d.]*|node|ruby|perl|php|osascript|R(?:script)?|deno|bun|lua|tclsh|awk"
+CODE_RUNNERS = re.compile(CODE_NAMES)  # the interpreters that are not shells
+PIPED_CODE = re.compile(r"\|\s*(?:\S*/)?(?:" + CODE_NAMES + r")" + NAME_AFTER)
+
+
+class HeredocText(NamedTuple):
+    text: str  # the command with the bodies written to a file dropped
+    bodies: list[tuple[int, int, str, bool]]  # (start, end, kind, expands) of each body kept at its top, in `text`
+    glued: dict[int, list[str]]  # where a `<<` ends in `text` -> the substitutions bash runs in its body
+
+
+def _owner(head: str) -> str:
+    """The command a `<<` belongs to, from the text of its simple command before it: `cat` in `LC_ALL=C cat >`."""
+    words = command_words([token for token in shell_tokens(head) if isinstance(token, Word)])
+    return Path(words[0]).name if words else ""
 
 
 def _strip_heredocs(command: str) -> str:
-    """Drop the bodies of here-documents written to a file (`cat > f <<EOF`, `tee f <<EOF`): their lines are
-    data, not commands. A body that an interpreter may run (`python3 - <<EOF`, `cat <<EOF | sh`) is kept, so
-    the paths it names are still seen."""
-    lines, kept, i = command.split("\n"), [], 0
-    while i < len(lines):
-        line = lines[i]
-        kept.append(line)
-        delimiters = heredoc_delimiters(line)
-        i += 1
-        if not delimiters:
+    return _heredoc_text(command).text
+
+
+@functools.lru_cache(maxsize=256)
+def _heredoc_text(command: str) -> HeredocText:
+    """The command with its here-documents handled (D052, D059), as bash reads them (`_scan`).
+
+    Drop the bodies of here-documents written to a file (`cat > f <<EOF`, `tee f <<EOF`), not piped to another
+    command: their lines are data, not commands. Their delimiter lines stay, so the command still reads the same
+    when a `$(...)` around it is read again. Any other body is kept, so the paths it names are still seen, as one
+    of three kinds:
+    - "shell", run by a shell (`bash <<'EOF'`, `cat <<'EOF' | sh`, `source`, `eval`): read as commands;
+    - "code", run by an interpreter that is not a shell (`python3 - <<'EOF'`, `cat <<'EOF' | node`): its
+      backticks are Markdown or JavaScript and its `$(...)` is text, whose paths are read like any path it names;
+    - "data", given to any other command (`gh pr create --body-file -`, `sudo -s`): its backticks are text, and its
+      `$(...)` are still read as commands, as a shell may run it.
+
+    Bash runs the command substitutions of a body whose delimiter is not quoted (`<<EOF`), when the command runs,
+    whatever is done with the body. Those are returned in `glued`, for the word after the `<<`, so they are read
+    once, from the folder that command runs in and inside its loop. A here-document inside a `$(...)` is left as
+    written: it is handled when that substitution is read."""
+    scan = _scan(command)
+    parts: list[str] = []
+    kept: list[tuple[int, int, str, bool]] = []
+    raw_glued: list[tuple[int, list[str]]] = []
+    dropped: list[tuple[int, int]] = []
+    at = 0
+    for heredoc in scan.heredocs:
+        if heredoc.depth or heredoc.newline < 0:
             continue
-        head = line[:line.index("<<")]
-        first = re.split(r"&&|\|\||;", head)[-1].split()
-        sink = bool(first) and Path(first[0]).name in DATA_SINKS and not INTERPRETERS.search(line)
-        for delimiter in delimiters:
-            body_start = i
-            while i < len(lines) and lines[i].strip() != delimiter:
-                i += 1
-            if not sink:
-                kept.extend(lines[body_start:i])
-            if i < len(lines):
-                kept.append("")  # the delimiter line, as an empty command
-            i += 1
-    return "\n".join(kept)
+        line = command[command.rfind("\n", 0, heredoc.op) + 1:heredoc.newline]
+        owner = _owner(command[heredoc.command:heredoc.op])
+        piped = bool(re.search(r"(?<!\|)\|(?!\|)", command[heredoc.op:heredoc.newline]))  # `cat <<EOF | x`
+        sink = owner in DATA_SINKS and not piped and not INTERPRETERS.search(line)
+        if CODE_RUNNERS.fullmatch(owner):
+            kind = "code"
+        elif SHELL_RUNNERS.search(line):
+            kind = "shell"
+        else:
+            kind = "code" if PIPED_CODE.search(line) else "data"
+        parts.append(command[at:heredoc.start])
+        if sink:
+            dropped.append((heredoc.start, heredoc.stop))
+        else:
+            parts.append(command[heredoc.start:heredoc.stop])
+            end = heredoc.stop - 1 if heredoc.closed and heredoc.stop > heredoc.start else heredoc.stop
+            if end > heredoc.start:
+                kept.append((heredoc.start, end, kind, not heredoc.quoted))
+        at = heredoc.stop
+        if not heredoc.quoted:
+            text = command[heredoc.start:heredoc.stop]
+            inner = [body for _, body in substitutions(text, heredoc=True)]
+            if kind == "shell" and not sink:  # `\$(...)` and `` \`...\` `` are left to the shell that runs it
+                live = [(0, 0)] + substitution_spans(text, heredoc=True) + [(len(text), len(text))]
+                rest = "".join(text[a[1]:b[0]] for a, b in zip(live, live[1:]))
+                rest = BACKTICK_ESCAPES.sub(r"\1", rest.replace("\\\n", ""))
+                inner += [body for _, body in substitutions(rest)]
+            if inner:
+                raw_glued.append((heredoc.op + 2, inner))
+    parts.append(command[at:])
+
+    ends, removed = [b for _, b in dropped], [0]
+    for a, b in dropped:
+        removed.append(removed[-1] + b - a)
+
+    def moved(position: int) -> int:  # where a position of the command lands once the dropped bodies are gone
+        return position - removed[bisect.bisect_right(ends, position)]
+
+    glued: dict[int, list[str]] = {}
+    for position, inner in raw_glued:
+        glued.setdefault(moved(position), []).extend(inner)
+    bodies = [(moved(a), moved(a) + b - a, kind, expands) for a, b, kind, expands in kept]
+    return HeredocText("".join(parts), bodies, glued)
 
 
 class Word(str):
@@ -391,7 +706,8 @@ class Word(str):
     end = 0
     pattern = ""  # the word as a glob pattern: its quoted parts escaped, as bash globs only what is not quoted
     globbing = False  # an unquoted `*`, `?` or `[` in it
-    herestring = False  # the text after `<<<`: a string, not a file
+    herestring = False  # the text after `<<<`, or a here-document's delimiter: not a file
+    glued: tuple | list = ()  # after `<<`: the substitutions bash runs in the body (D059)
 
 
 class Op(str):
@@ -425,61 +741,76 @@ def _quoted_pattern(text: str) -> str:
     return glob.escape(text).translate(QUOTED_BRACES)
 
 
+def _backtick_end(text: str, i: int) -> int:
+    """The index of the backtick that closes the one at `i`, past escaped ones (`\\``), or -1 when none does:
+    bash then fails, and the backtick is read as a plain character, so the rest of the command is still read."""
+    j, n = i + 1, len(text)
+    while j < n and text[j] != "`":
+        j += 2 if text[j] == "\\" else 1
+    return j if j < n else -1
+
+
 def _match_paren(text: str, i: int) -> int:
-    """The index of the `)` that closes the `(` at `i`, past quoted and escaped parentheses: `$(grep -c ')' f)`.
-    The end of the text when it never closes."""
-    depth, j, n = 0, i, len(text)
-    while j < n:
-        c = text[j]
-        if c == "\\":
-            j += 2
-            continue
-        if c in "'\"":
-            k = j + 1
-            while k < n and text[k] != c:
-                k += 2 if c == '"' and text[k] == "\\" else 1
-            j = k + 1
-            continue
-        depth += {"(": 1, ")": -1}.get(c, 0)
-        if depth == 0:
-            return j
-        j += 1
-    return n
+    """The index of the `)` that closes the `(` of a `$(` at `i`, read as bash parses it (`_scan`): past quotes,
+    comments and the bodies of here-documents, so `$(grep -c ')' f)` and `"$(cat <<'EOF' ... EOF\n)"` close where
+    bash closes them (D059). The end of the text when it never closes."""
+    return _scan(text, i + 1, "sub").end
 
 
-def substitutions(text: str) -> list[str]:
-    """The commands inside `$(...)` in a word as written: outside single quotes, not `$((` arithmetic (D058)."""
-    bodies, i, n, single, double = [], 0, len(text), False, False
-    while i < n:
-        c = text[i]
-        if c == "\\" and not single:
-            i += 2
-            continue
-        if c == "'" and not double:
-            single = not single
-        elif c == '"' and not single:
-            double = not double
-        elif not single and text.startswith("$(", i) and not text.startswith("$((", i):
-            end = _match_paren(text, i + 1)
-            bodies.append(text[i + 2:end])
-            i = end + 1
-            continue
-        i += 1
-    return bodies
+def substitution_spans(text: str, heredoc: bool = False) -> list[tuple[int, int]]:
+    """Where the command substitutions of a text are, `$(...)` and `` `...` ``: outside single quotes and comments,
+    not `$((` arithmetic, not escaped, not nested in another (D058, D059). In the body of a here-document
+    (`heredoc`), quotes are plain text, and a substitution that never closes is left out, as bash fails on it."""
+    return [(a, b) for a, b, _, _ in _scan(text, 0, "body" if heredoc else "code").substitutions]
 
 
-def shell_tokens(command: str) -> list:
+BACKTICK_ESCAPES = re.compile(r"\\([$`\\])")
+QUOTED_BACKTICK_ESCAPES = re.compile(r"\\([$`\\\"])")
+
+
+def substitutions(text: str, heredoc: bool = False) -> list[tuple[str, str]]:
+    """The commands inside the substitutions of a word as written, each with its kind, "$" or "`". In
+    `` `...` ``, a backslash before `$`, a backtick or a backslash only escapes it, as in bash, so
+    `` `cat \\`ls\\`` `` holds `cat `ls``; inside double quotes, a backslash before `"` too (D059)."""
+    found = []
+    for a, b, kind, quoted in _scan(text, 0, "body" if heredoc else "code").substitutions:
+        if kind == "$":
+            found.append(("$", text[a + 2:b - 1]))
+        else:
+            found.append(("`", (QUOTED_BACKTICK_ESCAPES if quoted else BACKTICK_ESCAPES).sub(r"\1", text[a + 1:b - 1])))
+    return found
+
+
+def shell_tokens(command: str, bodies: list | tuple = (), plain: bool = False) -> list:
     """Words, operators and comments, with bash's quoting rules (D054).
 
     `'...'`, `"..."` and a backslash make one word and never an operator, so find's `\\(` and `\\;` stay words.
     Adjacent pieces form one word (`'it'\\''s'`). A `#` at the start of a word begins a comment, so an apostrophe
-    in a comment opens no quote. `$(...)` stays inside its word, up to its own closing parenthesis. A
-    backslash-newline joins two lines. An unclosed quote runs to the end (D054, D058)."""
+    in a comment opens no quote. `$(...)` and `` `...` `` stay inside their word, also inside double quotes,
+    up to their own end; a backtick that never closes is a plain character. A backslash-newline joins two lines.
+    An unclosed quote runs to the end (D054, D058, D059).
+
+    `bodies` are the here-document bodies kept in the command (`_heredoc_text`): each is read on its own, so a
+    quote opened in a body ends with it. In a body no shell runs, and in a `plain` text, a backtick is a plain
+    character (Markdown in Python code) (D059)."""
     tokens: list = []
     i, n = 0, len(command)
+    starts = {a: (b, kind != "shell") for a, b, kind, _ in bodies}
+
+    def backtick(at: int) -> int:  # the end of a substitution opened by a backtick at `at`, else -1
+        if plain or command[at] != "`":
+            return -1
+        return _backtick_end(command, at)
+
     while i < n:
         c = command[i]
-        if c in " \t\r":
+        if i in starts:
+            end, text_only = starts[i]
+            for token in shell_tokens(command[i:end], plain=text_only):
+                token.start, token.end = token.start + i, token.end + i
+                tokens.append(token)
+            i = end
+        elif c in " \t\r":
             i += 1
         elif command.startswith("\\\n", i):  # a backslash-newline joins the lines, as in bash (D058)
             i += 2
@@ -513,6 +844,10 @@ def shell_tokens(command: str) -> list:
                         if command[j] == "\\" and j + 1 < n and command[j + 1] in '$`"\\\n':
                             piece.append(command[j + 1] if command[j + 1] != "\n" else "")
                             j += 2
+                        elif command.startswith("$(", j) or backtick(j) > 0:
+                            k = _match_paren(command, j + 1) if command[j] == "$" else backtick(j)
+                            piece.append(command[j:k + 1])  # "$(cat "a b.md")": its own quotes end nothing
+                            j = k + 1
                         else:
                             piece.append(command[j])
                             j += 1
@@ -525,8 +860,8 @@ def shell_tokens(command: str) -> list:
                     buf.append(command[i + 1])
                     pat.append(_quoted_pattern(command[i + 1]))
                     quoted, i = True, i + 2
-                elif c == "$" and i + 1 < n and command[i + 1] == "(":
-                    j = _match_paren(command, i + 1)
+                elif (c == "$" and i + 1 < n and command[i + 1] == "(") or backtick(i) > 0:
+                    j = _match_paren(command, i + 1) if c == "$" else backtick(i)
                     buf.append(command[i:j + 1])
                     pat.append(_quoted_pattern(command[i:j + 1]))
                     i = j + 1
@@ -543,7 +878,8 @@ def _segments(command: str) -> list[tuple[list, list, list, int, int, bool]]:
     """(words, input redirections, output redirections, subshells opened before, subshells closed after, piped)
     of each simple command. `piped` when its input comes from the command before it through `|`."""
     segments, words, inputs, outputs, opens, piped = [], [], [], [], 0, False
-    tokens = [t for t in shell_tokens(_strip_heredocs(command)) if not isinstance(t, Comment)]
+    doc = _heredoc_text(command)
+    tokens = [t for t in shell_tokens(doc.text, doc.bodies) if not isinstance(t, Comment)]
     i = 0
     while i < len(tokens):
         token = tokens[i]
@@ -553,7 +889,9 @@ def _segments(command: str) -> list[tuple[list, list, list, int, int, bool]]:
                 if isinstance(target, Word):
                     if words and words[-1].isdigit() and not words[-1].quoted and words[-1].end == token.start:
                         words.pop()  # the fd number of `2>`
-                    target.herestring = "<<<" in token
+                    target.herestring = "<<" in token
+                    if "<<<" not in token and "<<" in token:
+                        target.glued = doc.glued.get(token.end, ())
                     (inputs if "<" in token else outputs).append(target)
                     i += 2
                     continue
@@ -796,7 +1134,7 @@ def _find_parts(words: list[str]) -> tuple[list[str], tuple, int | None, str | N
     - A test is kept with its option and pattern as written, negated or not.
     - A pattern dropped by `-prune` does not narrow: `-name .git -prune -o -name '*.md'` keeps only `*.md`.
     - Patterns inside a negated group (`! \\( ... \\)`) are not modelled, so they do not narrow.
-    - A pattern holding a variable narrows nothing.
+    - A pattern holding a variable or a substitution narrows nothing.
     - Of several -exec commands, the first that reads counts.
     Each of these fails closed."""
     starts, tests, depth, runs = [], [], None, None
@@ -844,7 +1182,7 @@ def _find_parts(words: list[str]) -> tuple[list[str], tuple, int | None, str | N
             while i < len(words) and words[i] not in (";", "+"):
                 i += 1
         negate, i = False, i + 1
-    if any("$" in pattern for _, pattern, _ in tests):
+    if any("$" in pattern or "`" in pattern for _, pattern, _ in tests):
         tests = []
     return starts or ["."], tuple(tests), depth, runs
 
@@ -869,19 +1207,36 @@ def files_from_shell(command: str, root: Path, origin: Path | None = None, start
     Best effort, and conservative: any command outside NO_READ_COMMANDS reads every file it names, in any word
     or inside quoted code, with globs and braces expanded; `cd` is followed where bash goes; a recursive search
     (`grep -r`, `rg`, `find -exec`, `find | xargs`) opens the files under the folders it names, or the current
-    folder, narrowed by its patterns; the commands inside `$(...)` are read like any other, from the folder
-    they run in; a `for` loop reads its list when its body runs a reader on the loop variable, as an argument,
-    an input redirection or inside `$(...)`. A path that is itself the output of a command or a variable other
-    than a `for` list, or a script's logic, is not seen (D036, D053, D054, D058).
+    folder, narrowed by its patterns; the commands inside `$(...)` and backticks, in a word or in a here-document
+    body bash expands, are read like any other, from the folder they run in; a `for` loop reads its list when its
+    body runs a reader on the loop variable, as an argument, an input redirection or inside a substitution. A path
+    that is itself the output of a command or a variable other than a `for` list, or a script's logic, is not seen
+    (D036, D053, D054, D058, D059).
     """
     read: list[str] = []
     written: list[str] = []
     searches: list[Search] = []
     pipeline: list[tuple[list, str]] = []  # the commands of the current pipeline so far, for `... | xargs cat`
+    opened: list[tuple[int, int]] = []  # (place in `loops`, body start) of each loop a here-document body opens
     # (variable, list, folder) of each open `for` loop, None for `while`, `until` and other loops; shared with the
     # commands inside `$(...)`, which run inside the same loop
     loops = [] if loops is None else loops
-    text = _strip_heredocs(command)  # the text whose positions the words carry
+    doc = _heredoc_text(command)  # the text whose positions the words carry, and its kept here-document bodies
+    text, body_starts = doc.text, [a for a, *_ in doc.bodies]
+
+    def body_of(position: int) -> tuple | None:
+        """The kept here-document body a word starts in: (start, end, kind, expands), or None."""
+        k = bisect.bisect_right(body_starts, position) - 1
+        return doc.bodies[k] if k >= 0 and position < doc.bodies[k][1] else None
+
+    def deeper(body: str, cwd: str) -> None:
+        """Read the commands of a substitution, from the folder it runs in, inside the same loops."""
+        more_read, more_written, more_searches = files_from_shell(body, root, origin, cwd, None, nesting + 1, loops)
+        for item in more_read:
+            _add(read, item)
+        for item in more_written:
+            _add(written, item)
+        searches.extend(x for x in more_searches if x not in searches)
 
     def take(word: str, cwd: str) -> None:
         """Count a word as read: each file it names or matches."""
@@ -924,38 +1279,59 @@ def files_from_shell(command: str, root: Path, origin: Path | None = None, start
         # the commands inside `$(...)`, from the folder this one runs in: `x=$(cat a.md)`, `echo "$(head b.md)"`
         if nesting < SUBSTITUTION_NESTING:
             for word in list(raw) + list(inputs) + list(outputs):
-                for body in substitutions(text[word.start:word.end]) if isinstance(word, Word) else []:
-                    more_read, more_written, more_searches = files_from_shell(body, root, origin, cwd, None,
-                                                                              nesting + 1, loops)
-                    for item in more_read:
-                        _add(read, item)
-                    for item in more_written:
-                        _add(written, item)
-                    searches.extend(x for x in more_searches if x not in searches)
+                if not isinstance(word, Word):
+                    continue
+                for body in word.glued:  # `cat <<EOF` whose body holds `$(...)`: run where the command runs
+                    deeper(body, cwd)
+                where = body_of(word.start)
+                if where and where[3]:  # an unquoted body: its substitutions are the glued ones, already read
+                    continue
+                for kind, body in substitutions(text[word.start:word.end]):
+                    if where and where[2] != "shell" and kind == "`":
+                        continue  # a backtick in a body no shell runs is text: Markdown, JavaScript
+                    if where and where[2] == "code":  # `$(...)` in Python code is text: the paths it names
+                        for piece in body.split():  # are read, as any path the code names
+                            take(piece, cwd)
+                        continue
+                    deeper(body, cwd)  # in a "data" body too: a shell may run it (`sudo -s`, `"$SHELL"`)
         for target in outputs:
             if target.isdigit() or target.startswith(("&", "/dev/")):
                 continue
             _add(written, relative(target, root, origin, cwd))
         files_in = [target for target in inputs if not getattr(target, "herestring", False)]
         for target in files_in:
+            if "$(" in target or "`" in target:  # `cat < `echo a.md``: the paths the substitution names
+                take(target, cwd)
+                continue
             rel = relative(target, root, origin, cwd)
             if _is_file(rel, root, origin):
                 _add(read, rel)
         # a loop reads its list when this command reads the loop variable: as a reader's argument, or as an input
         # redirection (`wc -l < "$f"`); a here-string, a listing or a folder move does not read it (D058)
         arguments = words[1:] if words and name not in NO_READ_COMMANDS | {"tee", "cd", "pushd", "popd"} else []
+        # in code that an unquoted here-document gives an interpreter, bash puts the path in: `open('$f')` (D059)
+        where = body_of(words[0].start) if words and isinstance(words[0], Word) else None
+        in_code = bool(where and where[2] != "shell" and where[3])
         for loop in loops:
-            if loop and (uses(loop[0], arguments) or uses(loop[0], files_in)):
+            if loop and (uses(loop[0], arguments) or uses(loop[0], files_in) or (in_code and uses(loop[0], words))):
                 for item in loop[1]:
                     take(item, loop[2])
         header = False
-        for k, word in enumerate(raw):  # loops open and close: an inner `done` closes the inner loop only
-            if word == "done":
-                if loops:
+        line = body_of(raw[0].start) if raw and isinstance(raw[0], Word) else None
+        code = bool(line and line[2] == "code")  # Python's `done = False` or `for x in y:` is no shell loop (D059)
+        for k, word in enumerate([] if code else raw):  # an inner `done` closes the inner loop only
+            if word == "done":  # in a body, another shell runs it: it closes only a loop that body opened (D059)
+                if loops and (not line or (opened and opened[-1] == (len(loops) - 1, line[0]))):
                     loops.pop()
+                    if opened and opened[-1][0] == len(loops):
+                        opened.pop()
             elif word in ("while", "until"):
+                if line:
+                    opened.append((len(loops), line[0]))
                 loops.append(None)
             elif word in ("for", "select"):
+                if line:
+                    opened.append((len(loops), line[0]))
                 loops.append((str(raw[k + 1]), list(raw[k + 3:]), cwd)
                              if word == "for" and k + 2 < len(raw) and raw[k + 2] == "in" else None)
                 header = True
@@ -1010,11 +1386,18 @@ def files_from_shell(command: str, root: Path, origin: Path | None = None, start
         for item in found:
             if item not in searches:
                 searches.append(item)
-        # the first word too, when it is not a command but a path: a line of code in a heredoc an interpreter runs
+        # the first word too, when it is not a command but a path, and any path in it in a body no shell runs:
+        # `open("a.md", "r")` and `` readFileSync(`a.md`, ...) `` start a word after `(` (D059)
+        in_text = bool(where and where[2] != "shell")
         for i, word in enumerate(words):
-            if i in not_paths or (i == 0 and not _is_file(relative(word, root, origin, cwd), root, origin)):
+            if i == 0 and not _is_file(relative(word, root, origin, cwd), root, origin):
+                for candidate in PATHISH_RE.findall(word) if in_text else []:  # no glob: `* item` is a list
+                    rel = relative(candidate, root, origin, cwd)
+                    if _is_file(rel, root, origin):
+                        _add(read, rel)
                 continue
-            take(word, cwd)
+            if i not in not_paths:
+                take(word, cwd)
     return read, written, searches
 
 
