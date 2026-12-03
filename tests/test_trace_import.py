@@ -835,3 +835,64 @@ def test_text_in_slugs_patterns_and_sed_scripts_is_not_stored(command, secret):
 def test_files_stay_in_a_stored_command(command):
     shown = t.shown_command(command)
     assert shown.split()[-1].strip("'") in ("me/profile.md", "wiki/index.md", "raw/highlights/the-snow-leopard-highlights.md"), shown
+
+
+# ---------------------------------------------------------------- backticks and here-document bodies (D059)
+
+@pytest.mark.parametrize("command", ["x=`cat company/q3.md`", 'echo "`head -3 company/q3.md`"',
+                                     "n=`wc -l < company/q3.md`", "x=`cat \\`echo company/q3.md\\``",
+                                     "cd company && x=`cat q3.md`", "for f in company/*.md; do x=`head $f`; done",
+                                     'echo "$(cat "company/q3.md")"', "echo `oops; cat company/q3.md"])
+def test_a_reader_inside_backticks_is_seen(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+@pytest.mark.parametrize("command", ["echo '`cat company/q3.md`'", "echo \\`cat company/q3.md\\`",
+                                     "x=`ls company`", "for f in company/*.md; do b=`basename $f`; done"])
+def test_backticks_that_read_nothing_add_nothing(deep, command):
+    assert local(deep, command) == [], command
+
+
+@pytest.mark.parametrize("command", ["cat > /tmp/out.md <<EOF\n$(cat company/q3.md)\nEOF",
+                                     "cat > /tmp/out.md <<EOF\nIt's `head -3 company/q3.md` here\nEOF",
+                                     "tee /tmp/out.md <<-EOF\n\tTotal: $(wc -l < company/q3.md)\n\tEOF",
+                                     "cd company && cat <<EOF > /tmp/out.md\n$(cat q3.md)\nEOF",
+                                     "cat <<EOF > /tmp/out.md && cd finance\n$(cat company/q3.md)\nEOF",
+                                     "for f in company/*.md; do cat <<EOF\n$(head -1 $f)\nEOF\ndone",
+                                     "cat <<A <<B\nnothing\nA\n$(cat company/q3.md)\nB",
+                                     "cat > /tmp/out.md <<EOF\ncosts $(\nEOF\ncat company/q3.md"])
+def test_a_reader_inside_an_unquoted_here_document_body_is_seen(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+@pytest.mark.parametrize("command", ["cat > /tmp/out.md <<'EOF'\n$(cat company/q3.md)\nEOF",
+                                     'cat > /tmp/out.md <<"EOF"\n`cat company/q3.md`\nEOF',
+                                     "cat > /tmp/out.md <<\\EOF\n$(cat company/q3.md)\nEOF",
+                                     "cat > /tmp/out.md <<EOF\n\\$(cat company/q3.md) and \\`cat company/q3.md\\`\nEOF",
+                                     "cat > /tmp/out.md <<EOF\n$(ls company)\nEOF"])
+def test_a_quoted_or_escaped_here_document_body_reads_nothing(deep, command):
+    assert local(deep, command) == [], command
+
+
+@pytest.mark.parametrize("command, secret", [
+    ("cat > /tmp/out.md <<EOF\nMy salary at Acme: $(cat company/q3.md)\nEOF", "salary"),
+    ("echo `echo my salary at Acme is 140k`", "salary"),
+    ('git commit -m "Leave Acme in `date +%B` for the startup offer"', "Acme"),
+])
+def test_backticks_and_here_document_bodies_leave_no_text_in_a_stored_command(command, secret):
+    shown = t.shown_command(command)
+    assert secret not in shown, shown
+
+
+@pytest.mark.parametrize("command", ["bash <<'EOF'\nx=$(cat company/q3.md)\nEOF", "cat <<'EOF' | sh\nx=`cat company/q3.md`\nEOF",
+                                     "python3 - <<'EOF'\ns = '''```\nnot code\n'''\nprint(open('company/q3.md').read())\nEOF",
+                                     "python3 - <<'EOF'\ncmd = \"wc -l $(ls company/q3.md)\"\nEOF"])
+def test_a_shell_body_runs_its_substitutions_and_paths_named_in_code_stay_read(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+@pytest.mark.parametrize("command", ["python3 - <<'EOF'\nprint('run `grep -rn Acme company` first')\nEOF",
+                                     "python3 - <<'EOF'\nnote = \"Use `cat company/*.md` or $(grep -rl Acme .)\"\nEOF",
+                                     "node - <<'EOF'\nconsole.log(`${process.cwd()} has grep -r`)\nEOF"])
+def test_backticks_and_searches_in_code_no_shell_runs_read_nothing(deep, command):
+    assert local(deep, command) == [], command

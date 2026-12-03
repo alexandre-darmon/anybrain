@@ -346,6 +346,12 @@ def _add(items: list[str], value: str) -> None:
 HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(?:(['\"])(.+?)\1|\\?([A-Za-z_][\w.-]*))")
 
 
+def _expands(match: re.Match) -> bool:
+    """True when bash expands the body of this here-document: its delimiter is not quoted (`<<EOF`, not
+    `<<'EOF'`, `<<"EOF"` or `<<\\EOF`)."""
+    return match.group(1) is None and "\\" not in match.group(0)
+
+
 def heredoc_delimiters(line: str) -> list[str]:
     return [m.group(2) or m.group(3) for m in HEREDOC_RE.finditer(line)]
 
@@ -353,33 +359,60 @@ def heredoc_delimiters(line: str) -> list[str]:
 INTERPRETERS = re.compile(r"(?<![\w.-])(?:ba|z|da|k|fi)?sh\b|python[\d.]*|node|ruby|perl|php|osascript|R(?:script)?\b|"
                           r"deno|bun|lua|tclsh|awk|xargs|eval|source|\.\s")
 DATA_SINKS = {"cat", "tee"}
+SHELL_RUNNERS = re.compile(r"(?<![\w.-])(?:ba|z|da|k|fi)?sh\b|eval|source|\.\s")  # the shells of INTERPRETERS
 
 
 def _strip_heredocs(command: str) -> str:
-    """Drop the bodies of here-documents written to a file (`cat > f <<EOF`, `tee f <<EOF`): their lines are
+    return _heredoc_text(command)[0]
+
+
+def _heredoc_text(command: str) -> tuple[str, list[tuple[int, int]]]:
+    """The command with its here-documents handled, and where the bodies kept as data sit in it.
+
+    Drop the bodies of here-documents written to a file (`cat > f <<EOF`, `tee f <<EOF`): their lines are
     data, not commands. A body that an interpreter may run (`python3 - <<EOF`, `cat <<EOF | sh`) is kept, so
-    the paths it names are still seen."""
-    lines, kept, i = command.split("\n"), [], 0
+    the paths it names are still seen.
+
+    Bash runs the command substitutions of a body whose delimiter is not quoted (`<<EOF`), when the command
+    runs. Those are glued to the delimiter word (`<<EOF$(cat a.md)`), so they are read from the folder that
+    command runs in, inside its loop, whatever is done with the body. The substitutions written in a kept body
+    run only when a shell runs it (`bash <<'EOF'`, `cat <<'EOF' | sh`): any other kept body is data, whose
+    `$(...)` and backticks are text, such as Markdown in Python code (D059)."""
+    lines, kept, data, i = command.split("\n"), [], [], 0
     while i < len(lines):
-        line = lines[i]
+        line, index = lines[i], len(kept)
         kept.append(line)
-        delimiters = heredoc_delimiters(line)
+        matches = list(HEREDOC_RE.finditer(line))
         i += 1
-        if not delimiters:
+        if not matches:
             continue
         head = line[:line.index("<<")]
         first = re.split(r"&&|\|\||;", head)[-1].split()
         sink = bool(first) and Path(first[0]).name in DATA_SINKS and not INTERPRETERS.search(line)
-        for delimiter in delimiters:
+        shell = bool(SHELL_RUNNERS.search(line))
+        glued = []
+        for match in matches:
+            delimiter = match.group(2) or match.group(3)
             body_start = i
             while i < len(lines) and lines[i].strip() != delimiter:
                 i += 1
+            body = "\n".join(lines[body_start:i])
+            if _expands(match):
+                glued.append((match.end(), "".join(body[a:b] for a, b in substitution_spans(body, heredoc=True))))
             if not sink:
+                if not shell:
+                    data.append((len(kept), len(kept) + i - body_start))
                 kept.extend(lines[body_start:i])
             if i < len(lines):
                 kept.append("")  # the delimiter line, as an empty command
             i += 1
-    return "\n".join(kept)
+        for at, extra in reversed(glued):
+            line = line[:at] + extra + line[at:]
+        kept[index] = line
+    offsets = [0]
+    for item in kept:
+        offsets.append(offsets[-1] + len(item) + 1)
+    return "\n".join(kept), [(offsets[a], offsets[b]) for a, b in data if b > a]
 
 
 class Word(str):
@@ -425,6 +458,15 @@ def _quoted_pattern(text: str) -> str:
     return glob.escape(text).translate(QUOTED_BRACES)
 
 
+def _backtick_end(text: str, i: int) -> int:
+    """The index of the backtick that closes the one at `i`, past escaped ones (`\\``), or -1 when none does:
+    bash then fails, and the backtick is read as a plain character, so the rest of the command is still read."""
+    j, n = i + 1, len(text)
+    while j < n and text[j] != "`":
+        j += 2 if text[j] == "\\" else 1
+    return j if j < n else -1
+
+
 def _match_paren(text: str, i: int) -> int:
     """The index of the `)` that closes the `(` at `i`, past quoted and escaped parentheses: `$(grep -c ')' f)`.
     The end of the text when it never closes."""
@@ -433,6 +475,9 @@ def _match_paren(text: str, i: int) -> int:
         c = text[j]
         if c == "\\":
             j += 2
+            continue
+        if c == "`" and _backtick_end(text, j) > 0:
+            j = _backtick_end(text, j) + 1
             continue
         if c in "'\"":
             k = j + 1
@@ -447,36 +492,62 @@ def _match_paren(text: str, i: int) -> int:
     return n
 
 
-def substitutions(text: str) -> list[str]:
-    """The commands inside `$(...)` in a word as written: outside single quotes, not `$((` arithmetic (D058)."""
-    bodies, i, n, single, double = [], 0, len(text), False, False
+def substitution_spans(text: str, heredoc: bool = False) -> list[tuple[int, int]]:
+    """Where the command substitutions of a text are, `$(...)` and `` `...` ``: outside single quotes, not `$((`
+    arithmetic, not escaped (D058, D059). In the body of a here-document (`heredoc`), quotes are plain text,
+    and a substitution that never closes is left out, as bash fails on it."""
+    spans, i, n, single, double = [], 0, len(text), False, False
     while i < n:
         c = text[i]
         if c == "\\" and not single:
             i += 2
             continue
-        if c == "'" and not double:
+        if c == "'" and not double and not heredoc:
             single = not single
-        elif c == '"' and not single:
+        elif c == '"' and not single and not heredoc:
             double = not double
         elif not single and text.startswith("$(", i) and not text.startswith("$((", i):
             end = _match_paren(text, i + 1)
-            bodies.append(text[i + 2:end])
+            if end < n or not heredoc:
+                spans.append((i, end + 1))
+            i = end + 1
+            continue
+        elif not single and c == "`" and _backtick_end(text, i) > 0:
+            end = _backtick_end(text, i)
+            spans.append((i, end + 1))
             i = end + 1
             continue
         i += 1
-    return bodies
+    return spans
 
 
-def shell_tokens(command: str) -> list:
+BACKTICK_ESCAPES = re.compile(r"\\([$`\\])")
+
+
+def substitutions(text: str) -> list[str]:
+    """The commands inside the substitutions of a word as written. In `` `...` ``, a backslash before `$`, a
+    backtick or a backslash only escapes it, as in bash, so `` `cat \\`ls\\`` `` holds `cat `ls`` (D059)."""
+    return [text[a + 2:b - 1] if text[a] == "$" else BACKTICK_ESCAPES.sub(r"\1", text[a + 1:b - 1])
+            for a, b in substitution_spans(text)]
+
+
+def shell_tokens(command: str, plain: list | tuple = ()) -> list:
     """Words, operators and comments, with bash's quoting rules (D054).
 
     `'...'`, `"..."` and a backslash make one word and never an operator, so find's `\\(` and `\\;` stay words.
     Adjacent pieces form one word (`'it'\\''s'`). A `#` at the start of a word begins a comment, so an apostrophe
-    in a comment opens no quote. `$(...)` stays inside its word, up to its own closing parenthesis. A
-    backslash-newline joins two lines. An unclosed quote runs to the end (D054, D058)."""
+    in a comment opens no quote. `$(...)` and `` `...` `` stay inside their word, also inside double quotes,
+    up to their own end; a backtick that never closes is a plain character, and so is any backtick inside the
+    `plain` spans, the here-document bodies no shell runs (Markdown in Python code). A backslash-newline joins
+    two lines. An unclosed quote runs to the end (D054, D058, D059)."""
     tokens: list = []
     i, n = 0, len(command)
+
+    def backtick(at: int) -> int:  # the end of a substitution opened by a backtick at `at`, else -1
+        if command[at] != "`" or any(a <= at < b for a, b in plain):
+            return -1
+        return _backtick_end(command, at)
+
     while i < n:
         c = command[i]
         if c in " \t\r":
@@ -513,6 +584,10 @@ def shell_tokens(command: str) -> list:
                         if command[j] == "\\" and j + 1 < n and command[j + 1] in '$`"\\\n':
                             piece.append(command[j + 1] if command[j + 1] != "\n" else "")
                             j += 2
+                        elif command.startswith("$(", j) or backtick(j) > 0:
+                            k = _match_paren(command, j + 1) if command[j] == "$" else backtick(j)
+                            piece.append(command[j:k + 1])  # "$(cat "a b.md")": its own quotes end nothing
+                            j = k + 1
                         else:
                             piece.append(command[j])
                             j += 1
@@ -525,8 +600,8 @@ def shell_tokens(command: str) -> list:
                     buf.append(command[i + 1])
                     pat.append(_quoted_pattern(command[i + 1]))
                     quoted, i = True, i + 2
-                elif c == "$" and i + 1 < n and command[i + 1] == "(":
-                    j = _match_paren(command, i + 1)
+                elif (c == "$" and i + 1 < n and command[i + 1] == "(") or backtick(i) > 0:
+                    j = _match_paren(command, i + 1) if c == "$" else backtick(i)
                     buf.append(command[i:j + 1])
                     pat.append(_quoted_pattern(command[i:j + 1]))
                     i = j + 1
@@ -543,7 +618,7 @@ def _segments(command: str) -> list[tuple[list, list, list, int, int, bool]]:
     """(words, input redirections, output redirections, subshells opened before, subshells closed after, piped)
     of each simple command. `piped` when its input comes from the command before it through `|`."""
     segments, words, inputs, outputs, opens, piped = [], [], [], [], 0, False
-    tokens = [t for t in shell_tokens(_strip_heredocs(command)) if not isinstance(t, Comment)]
+    tokens = [t for t in shell_tokens(*_heredoc_text(command)) if not isinstance(t, Comment)]
     i = 0
     while i < len(tokens):
         token = tokens[i]
@@ -881,7 +956,7 @@ def files_from_shell(command: str, root: Path, origin: Path | None = None, start
     # (variable, list, folder) of each open `for` loop, None for `while`, `until` and other loops; shared with the
     # commands inside `$(...)`, which run inside the same loop
     loops = [] if loops is None else loops
-    text = _strip_heredocs(command)  # the text whose positions the words carry
+    text, data = _heredoc_text(command)  # the text whose positions the words carry, and its data bodies
 
     def take(word: str, cwd: str) -> None:
         """Count a word as read: each file it names or matches."""
@@ -924,7 +999,15 @@ def files_from_shell(command: str, root: Path, origin: Path | None = None, start
         # the commands inside `$(...)`, from the folder this one runs in: `x=$(cat a.md)`, `echo "$(head b.md)"`
         if nesting < SUBSTITUTION_NESTING:
             for word in list(raw) + list(inputs) + list(outputs):
-                for body in substitutions(text[word.start:word.end]) if isinstance(word, Word) else []:
+                if not isinstance(word, Word):
+                    continue
+                if any(a <= word.start < b for a, b in data):  # a here-document body no shell runs: the
+                    for a, b in substitution_spans(text[word.start:word.end]):  # paths its `$(...)` name are
+                        if text[word.start + a] == "$":  # read, as in any other word; its backticks are text
+                            for piece in text[word.start + a + 2:word.start + b - 1].split():
+                                take(piece, cwd)
+                    continue
+                for body in substitutions(text[word.start:word.end]):
                     more_read, more_written, more_searches = files_from_shell(body, root, origin, cwd, None,
                                                                               nesting + 1, loops)
                     for item in more_read:

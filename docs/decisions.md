@@ -897,4 +897,16 @@ The last check of D054 stopped at a usage limit before its verifiers ran (D055).
   - no local-only read was lost; 8 were gained, each a real read (`$(grep -rl ...)`, a negated find group, `find -exec`);
   - one read was lost, `index.md` inside `MF_BASH="cp index.md ..."`, which is a variable's value and runs nothing;
   - 1,973 stored commands changed. Each change replaces a sed script by its length; none shows text the old code hid.
-- **Known limits, for a later round.** Backticks (`` `cat x` ``) and substitutions inside an unquoted here-document body are not read. A table whose header row says "Sources used" and whose sources sit in the rows below is scanned with the notes' slack. A prose word such as "Me/You" in a source item still fails closed (D054).
+- **Known limits, for a later round.** Backticks (`` `cat x` ``) and substitutions inside an unquoted here-document body are not read (both read since D059). A table whose header row says "Sources used" and whose sources sit in the rows below is scanned with the notes' slack. A prose word such as "Me/You" in a source item still fails closed (D054).
+
+## D059 · Backticks and here-document bodies
+
+- **Owner request, 2026-12-03:** "Corrige aussi les backticks et les here-documents", the two limits D058 left.
+- **Backticks.** `` `cat x` `` is a command substitution, like `$(cat x)`, and is read the same way: in any word, an assignment included, inside double quotes, nested with `` \` ``, in a loop body that uses the loop variable. Inside backticks, a backslash before `$`, a backtick or a backslash only escapes it, as in bash. A backtick inside single quotes or escaped (`` \` ``) is text. A backtick that never closes is a plain character: bash fails on it, and the rest of the command is still read.
+- **Double quotes.** `$(...)` and backticks inside double quotes keep their own quotes, so `echo "$(cat "a b.md")"` is one word, as in bash. Before, the inner quote ended the outer one.
+- **Here-document bodies.** Bash runs the substitutions of a body whose delimiter is not quoted (`<<EOF`), when the command runs; a quoted delimiter (`<<'EOF'`, `<<"EOF"`, `<<\\EOF`) keeps the body as text. Those substitutions are now read, whatever is done with the body (written to a file by `cat` or `tee`, or given to another command), from the folder the command runs in and inside its loop. In such a body, quotes are plain text and `\\$` is a dollar sign.
+- **Bodies no shell runs.** A body kept because an interpreter may run it (`python3 - <<'EOF'`) is code, not shell: its backticks are Markdown or JavaScript, and its `$(...)` is text. There, a backtick is a plain character, and the paths that a `$(...)` names are read like any other path the code names, without running its commands as searches. A body that a shell runs (`bash <<'EOF'`, `cat <<'EOF' | sh`, `source`, `eval`) is read as commands, substitutions included.
+- **Differential test.** The new code and `main` read the same 8,183 shell commands from this machine's transcripts:
+  - no command raised an error, and no read was gained;
+  - two searches were lost, each a `grep -r` written inside a Python string (`want = ["grep -rln ..."]`), which no shell runs;
+  - 3 stored commands changed, each to the bash reading of `"$(... "...")"`: one now hides Python code the old code stored, and two show the `; done | head -20` that follows an `echo`.
