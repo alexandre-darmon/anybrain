@@ -440,7 +440,7 @@ All pages are Markdown with YAML frontmatter delimited by `---`. Scripts read fr
 | --- | --- | --- | --- |
 | `title` | string | yes | Human title, any language |
 | `type` | enum | yes | `book`, `concept`, `note`, `project`, `profile`, `brief`, `report`, and with P1b `draft`, `published`, `channel` |
-| `description` | string | yes | ≤ 150 characters. Becomes the index line. States what the page says, not what it is ("Win by creating the category you are judged in", not "A page about category design") |
+| `description` | string | yes | ≤ 120 characters, aim for 80 to 100 (D057). Becomes the index line. States what the page says, not what it is ("Win by creating the category you are judged in", not "A page about category design") |
 | `tags` | list[str] | yes (may be empty) | kebab-case, reuse existing tags first |
 | `aliases` | list[str] | no | Other names used in links (`[[Snow Leopard]]`) |
 | `language` | `fr` \| `en` | yes | Language of the body |
@@ -800,7 +800,7 @@ Acceptance: on `vault.example/`, generated files are byte-identical to the commi
 
 | Flag | Checks |
 | --- | --- |
-| `--schema` | Required fields per type; enums; `description` ≤ 150 chars; dates valid; filename kebab-case |
+| `--schema` | Required fields per type; enums; `description` ≤ 120 chars; dates valid; filename kebab-case |
 | `--links` | Broken links |
 | `--graph` | Section 13.6 |
 | `--stale` | Active project past `next_review`; `reading` book with `updated` > 90 days; `Now` older than the newest Timeline entry by > 14 days |
@@ -1413,6 +1413,7 @@ P2, P3, P4 are planned only after step 18 and the 4-week measure. One exception:
 | Q44 | 17.3 adds QMD only when an eval gate fails. May it come earlier? | **Decided by the owner (2026-11-19): yes**, "Ensuite implemente QMD stp". Opt-in per vault (`[search] engine = "qmd"`), so `anybrain eval` can compare runs with and without it (D055) |
 | Q45 | 17.2 indexes the whole vault and calls that safe because QMD is local, but results carry snippets of confidential files into frontier sessions. How is the routing kept? | Two indexes built from the routing, a wrapper that picks one by profile and hides what the profile may not read, no QMD MCP server, and direct `qmd` use counted by traces as a search of the whole vault (D055) |
 | Q46 | Should the owner's notes be merged to cut the number of files? | **Decided by the owner (2026-12-03): no mass merge.** Duplicates become one page, micro-notes join the page they belong to, `journal/` and `raw/` stay as they are, and the owner's text is copied verbatim (D056) |
+| Q47 | Is 150 characters the right limit for `description`? | **Decided by the owner (2026-12-03): at most 120, aim for 80 to 100.** The limit is the index line, not the page (D057) |
 
 ---
 
