@@ -44,7 +44,7 @@ BULLET_RE = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
 NOTES_HEADING = "notes for the owner"
 LANGUAGES = ("fr", "en")
-DESCRIPTION_MAX = 150
+DESCRIPTION_MAX = 120  # the index line; aim for 80 to 100 characters (D057)
 YEAR_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 

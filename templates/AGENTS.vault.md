@@ -68,4 +68,4 @@ Procedures live in the skill folders linked by `anybrain init`: `ingest`, `ask`,
 
 ## Page templates
 
-`.harness/templates/{book,concept,note,project,profile,brief,draft,published,channel,voice}.md`. Every page has frontmatter with `title`, `type`, `description` (at most 150 characters; it becomes the index line, and says what the page claims), `tags`, `language`, `created`, `updated`, `sources`, `sensitivity`.
+`.harness/templates/{book,concept,note,project,profile,brief,draft,published,channel,voice}.md`. Every page has frontmatter with `title`, `type`, `description` (at most 120 characters, aim for 80 to 100: one sentence that says what the page claims; it becomes the index line), `tags`, `language`, `created`, `updated`, `sources`, `sensitivity`.
