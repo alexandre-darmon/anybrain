@@ -1412,6 +1412,7 @@ P2, P3, P4 are planned only after step 18 and the 4-week measure. One exception:
 | Q43 | Does a search with the harness's own search tool (not the shell) read the local-only files it goes through? | Open. Traces count only file reads and shell commands, as in step 10; the search tool is to be measured on a live session (D050) |
 | Q44 | 17.3 adds QMD only when an eval gate fails. May it come earlier? | **Decided by the owner (2026-11-19): yes**, "Ensuite implemente QMD stp". Opt-in per vault (`[search] engine = "qmd"`), so `anybrain eval` can compare runs with and without it (D055) |
 | Q45 | 17.2 indexes the whole vault and calls that safe because QMD is local, but results carry snippets of confidential files into frontier sessions. How is the routing kept? | Two indexes built from the routing, a wrapper that picks one by profile and hides what the profile may not read, no QMD MCP server, and direct `qmd` use counted by traces as a search of the whole vault (D055) |
+| Q46 | Should the owner's notes be merged to cut the number of files? | **Decided by the owner (2026-12-03): no mass merge.** Duplicates become one page, micro-notes join the page they belong to, `journal/` and `raw/` stay as they are, and the owner's text is copied verbatim (D056) |
 
 ---
 

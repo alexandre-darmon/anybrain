@@ -852,3 +852,14 @@ The rest were forms D053 did not cover.
 
   The other 14 claims of that check were not verified and wait for a later round.
 - **Not tested here:** meaning search with the real models, which this network cannot download. It runs on the owner's Mac on the first `anybrain search . --refresh`.
+
+## D056 · Consolidating notes during the migration
+
+- **Owner decision, 2026-12-03.** The question was whether to merge notes to cut the number of files. The answer: no mass merge, and consolidation in four targeted cases (Q46).
+  - Duplicates (one idea under two names) become one page; the other name is an alias. `lint` already proposes merges weekly.
+  - Micro-notes (a few lines, one idea, belonging to a page) join that page instead of standing as orphan pages.
+  - `journal/` and `raw/` stay as they are.
+  - The owner's text is never rewritten: consolidating means choosing the target page, and the paragraphs are copied verbatim.
+- **Why not a mass merge.** What costs is the files opened per answer (at most 8) and the text read, not the number of files. A large merged file makes the agent read more to find one paragraph. It also blurs the index line, the links of the graph, and the owner's protected sections, which hold one position per page. Measure first: `anybrain index . --stats` and the gates of `anybrain eval` (median files read, index weight) say whether a domain has too many pages.
+- **The `migrate` skill** now says how to handle duplicates, micro-notes, daily notes and sources. Nothing changes in `migrate check`: a folded note is `mapped to` the page that holds its words, and its paragraphs must survive verbatim there.
+- **The 150-character `description`** stays (11.1). It limits the index line, not the page. At about 40 tokens a line, a domain index under the 5,000-token gate holds about 120 pages; at 300 characters it would hold about 60.
