@@ -896,3 +896,85 @@ def test_a_shell_body_runs_its_substitutions_and_paths_named_in_code_stay_read(d
                                      "node - <<'EOF'\nconsole.log(`${process.cwd()} has grep -r`)\nEOF"])
 def test_backticks_and_searches_in_code_no_shell_runs_read_nothing(deep, command):
     assert local(deep, command) == [], command
+
+
+@pytest.mark.parametrize("command", [
+    "git commit -m \"$(cat <<'EOF'\nDon't merge yet\nEOF\n)\" && cat company/q3.md",
+    "gh pr create --body \"$(cat <<'EOF'\nIt's ready\nEOF\n)\"; cat company/q3.md",
+    "cat > /tmp/out.md <<'EOF'\nUse ` for inline code\nEOF\ncat company/q3.md",
+    "cat > wiki/sources.md <<'EOF'\nIt's a list\nEOF\ncat company/q3.md",
+    "grep -c \"<<'EOF'\" notes.md\nn=$(cat company/q3.md)",
+    "ls # a <<EOF here\nn=$(cat company/q3.md)",
+    "echo $((1<<EOF))\nn=$(cat company/q3.md)",
+    "cat > /tmp/out.md <<EOF\n  EOF\n$(cat company/q3.md)\nEOF",
+])
+def test_quotes_and_backticks_in_a_body_do_not_hide_the_commands_after_it(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+@pytest.mark.parametrize("command", [
+    "sudo -s <<'EOF'\nx=$(cat company/q3.md)\nEOF",
+    "cat <<'EOF' | \"$SHELL\"\nx=$(cat company/q3.md)\nEOF",
+    "cat <<'EOF' | while read f; do cat \"$f\"; done\ncompany/q3.md\nEOF",
+    "bash <<EOF\necho `cat company/q3.md`\nEOF",
+    "python3 - <<'EOF'\nprint(open(\"company/q3.md\", \"r\").read())\nEOF",
+    "for f in company/*.md; do python3 - <<EOF\nprint(open('$f').read())\nEOF\ndone",
+    "find company -name \"`echo '*.md'`\" -exec cat {} +",
+    "cat < `echo company/q3.md`",
+    "node - <<'EOF'\nconsole.log(require('fs').readFileSync(`company/q3.md`, 'utf8'))\nEOF",
+    "cat <<'EOF' \\\n  | sh\ncd company && cat q3.md\nEOF",
+    "cat <<'EOF' |\ncd company && cat q3.md\nEOF\nsh",
+])
+def test_a_body_run_by_a_shell_or_code_and_a_substituted_target_are_read(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+@pytest.mark.parametrize("command", [
+    "R=/tmp; cat > $R/a.py <<'EOF'\nprint(open('company/q3.md').read())\nEOF",
+    "for f in company/*.md; do cat > /tmp/out.md <<EOF\n$(basename $f)\nEOF\ndone",
+    "cat > /tmp/notes.md <<'EOF'\n* first item\n* second item\nEOF",
+    "cat >> tests/test_evals.py <<'EOF'\nassert reads == ['company/q3.md']\nEOF",
+    "gh issue create --title 'Fix it. Now' --body-file - <<'EOF'\nRun `grep -rn budget company` first.\nEOF",
+])
+def test_text_in_a_body_that_no_shell_runs_reads_nothing(deep, command):
+    assert local(deep, command) == [], command
+
+
+@pytest.mark.parametrize("command, secret", [
+    ("cat > /tmp/x <<E\"OF\"\nmy salary at Acme\nEOF", "salary"),
+    ("cat > /tmp/x <<$'EOF'\nmy salary at Acme\nEOF", "salary"),
+    ("x=`ls; echo private note`", "private"),
+    ("x=$(ls # note about my salary\n)", "salary"),
+    ("Don't tell anyone about the Acme salary offer this week", "salary"),
+])
+def test_quoted_delimiters_substitutions_and_open_quotes_leave_no_text_in_a_stored_command(command, secret):
+    shown = t.shown_command(command)
+    assert secret not in shown, shown
+
+
+def test_a_long_command_path_stays_in_a_stored_command():
+    command = "$S/review-tools/zsh/bin/zsh-static -f -c true"
+    assert t.shown_command(command) == command
+
+
+def test_nested_shell_bodies_are_read_once_per_level(deep, monkeypatch):
+    def nest(level):
+        return "cat company/q3.md" if level == 0 else f"bash <<E{level}\n$({nest(level - 1)}\n)\nE{level}"
+    calls, real = [], t.files_from_shell
+    monkeypatch.setattr(t, "files_from_shell", lambda *a, **k: calls.append(1) or real(*a, **k))
+    assert "company/q3.md" in local(deep, nest(6))
+    assert len(calls) == 7
+
+
+@pytest.mark.parametrize("command", [
+    "for f in company/*.md; do python3 - <<EOF\ndone = False\nprint(open('$f').read())\nEOF\ndone",
+    "for f in company/*.md; do sudo -s <<EOF\ndone\nEOF\ncat $f; done",
+    "for f in company/*.md; do bash <<'EOF'\ndone\nEOF\ncat $f; done",
+    "bash <<'EOF'\nfor f in company/*.md; do\n  cat $f\ndone\nEOF",
+])
+def test_a_done_in_a_body_closes_only_a_loop_that_body_opened(deep, command):
+    assert "company/q3.md" in local(deep, command), command
+
+
+def test_a_backtick_inside_double_quotes_drops_the_backslash_before_a_quote(deep):
+    assert "company/Board deck [final].md" in local(deep, 'echo "`cat \\"company/Board deck [final].md\\"`"')
