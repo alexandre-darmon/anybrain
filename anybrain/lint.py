@@ -767,7 +767,8 @@ LINK_ITEM_RE = re.compile(r"\[\[[^\]]+\]\]|\[[^\]]*\]\((?:[^()]|\([^()]*\))+\)")
 URL_RE = re.compile(r"<?\b[a-z][a-z0-9+.-]*://[^\s>,;]*>?", re.I)
 VAULT_TOPS = {d.split("/", 1)[0] for d in v.DOMAINS} | {"raw"}
 SOURCES_LABEL_RE = re.compile(
-    r"^(\s*)(?:#{1,6}\s+)?[-*+]?\s*[*_]{0,2}\s*sources?(?:\s+used)?\s*[*_]{0,2}\s*:?[*_]{0,2}\s*(.*)$", re.I)
+    r"^(\s*)(?:#{1,6}\s+)?(?:[-*+]|\d+[.)]|\|)?\s*[*_]{0,2}\s*sources?(?:\s+used)?\s*[*_]{0,2}\s*[:|]?[*_]{0,2}\s*(.*)$",
+    re.I)  # `- Sources used:`, `2. Sources used:`, `| Sources used | ... |`, a heading (D054, D058)
 
 
 def looks_like_path(token: str) -> bool:
@@ -831,6 +832,8 @@ def content_sources(page: v.Page) -> list[str]:
         item = item.strip().strip("`'\"").rstrip(",;.").strip()
         if not item or URL_RE.fullmatch(item) or item in found or not re.search(r"\w", item):
             continue
+        if is_host_word(item):
+            continue  # `linkedin.com/company/x`: an external page; content_findings still resolves it (D058)
         if re.fullmatch(r"\[[^\]]*\]\(\s*<?[a-z][a-z0-9+.-]*://(?:[^()]|\([^()]*\))*\)", item, re.I):
             continue  # an external source, not a vault page
         found.append(item)
@@ -867,6 +870,11 @@ LOCAL_URL_RE = re.compile(r"\b((?:file|obsidian|vscode)://[^\s)>\]\[]*)", re.I)
 WEB_URL_RE = re.compile(r"\b(?:https?|ftp)://[^\s)>\]]*", re.I)
 WEB_LINK_RE = re.compile(r"\[[^\]]*\]\(\s*<?(?:https?|ftp)://(?:[^()]|\([^()]*\))*\)", re.I)  # its text too
 HOST_WORD_RE = re.compile(r"(?<![\w/.@-])(?:www\.)?[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/\S*")  # linkedin.com/company/x
+
+
+def is_host_word(text: str) -> bool:
+    """A domain written without a scheme. `x.com/../company/a.md` climbs back into the vault: not a domain."""
+    return bool(HOST_WORD_RE.fullmatch(text.strip())) and ".." not in text.split("/")
 
 
 def has_known_extension(word: str) -> bool:
@@ -913,7 +921,9 @@ def _local_url_paths(text: str) -> list[str]:
             continue
         scheme = parts.scheme.lower()
         if scheme in ("file", "vscode"):
-            paths.append(unquote(parts.path))
+            path = unquote(parts.path)
+            # `vscode://file/<path>:12:3`: the line and column after the file name are not part of the path (D058)
+            paths.append(re.sub(r"(\.[A-Za-z0-9]{1,5}):\d+(?::\d+)?$", r"\1", path) if scheme == "vscode" else path)
             continue
         query = parse_qs(parts.query)
         found = [unquote(x) for key in ("file", "path", "filepath") for x in query.get(key, [])]
@@ -1107,10 +1117,25 @@ def content_findings(ctx: Context, page: v.Page, patterns=None, clients=None) ->
             if target:
                 check_source(f"{written} ({target})", target)
     clean = HOST_WORD_RE.sub(" ", WEB_URL_RE.sub(" ", WEB_LINK_RE.sub(" ", LOCAL_URL_RE.sub(" ", others))))
-    for word in source_words(clean):  # a page named with its folder anywhere in the notes (D054)
+    for text in declared:  # a domain-shaped word may still be a vault path: `brain.v2/company/admin.md` (D058)
+        for word in re.split(r"[\s,;()<>]+", WEB_URL_RE.sub(" ", text)):
+            word = word.strip("`'\"*_").rstrip(".,;:!?")
+            if is_host_word(word):
+                target = resolve_written(ctx, word, rel)
+                if target:
+                    check_source(f"{word} ({target})", target)
+    for word in source_words(clean):  # a page named anywhere in the notes (D054, D058)
         if "/" in word and path_shaped(word):
             target = resolve_written(ctx, word, rel)
             if target:
+                check_source(f"{word} ({target})", target)
+        elif "/" not in word and has_known_extension(word):
+            # a mission or confidential page named by its file name alone; the generic file names of company/
+            # and finance/ (`decisions.md`) stay prose there
+            target, _ = resolve_source(ctx, word, rel)
+            other = ctx.graph.nodes[target].page if target in ctx.graph.nodes else None
+            if other and target.split("/", 1)[0].lower() not in v.CONFIDENTIAL_FOLDERS and (
+                    other.meta.get("kind") == "mission" or other.sensitivity == "confidential"):
                 check_source(f"{word} ({target})", target)
     node = ctx.graph.nodes.get(rel)
     for _, target in node.targets if node else []:
